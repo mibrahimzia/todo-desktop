@@ -54,6 +54,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $match = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' |
+            Select-Object -First 1
+          if (-not $match) { throw "Could not read version from Cargo.toml" }
+          $cargoVer = $match.Matches[0].Groups[1].Value
+          if ($tag -ne $cargoVer) {
+            throw "Tag v$tag does not match Cargo.toml version $cargoVer. Bump the version before tagging."
+          }
+
       - name: Ensure WiX Toolset 3
         shell: pwsh
         run: |

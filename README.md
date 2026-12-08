@@ -57,12 +57,15 @@ Pushing a `v*` tag additionally builds the MSI, writes `latest.json`, and publis
 https://api.github.com/repos/mibrahimzia/todo-desktop/releases/latest
 ```
 
-Cut a release with:
+Cut a release by bumping `version` in `Cargo.toml`, committing, then tagging the same version:
 
 ```powershell
+# after updating version = "0.2.1" in Cargo.toml and pushing main
 git tag v0.2.1
 git push origin v0.2.1
 ```
+
+The release job fails if the tag does not match the `Cargo.toml` version, preventing an updater loop.
 
 ## Contributing
 
