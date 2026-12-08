@@ -67,6 +67,7 @@ git push origin v0.2.1
 ```
 
 The release job fails if the tag does not match the `Cargo.toml` version, preventing an updater loop.
+To retry a release without moving its tag, manually dispatch the workflow on `main` and set `release_tag` to the existing tag (for example, `v0.2.1`). The workflow checks out that tag for the build and explicitly writes UTF-8 files without a byte-order mark.
 
 ## Contributing
 
