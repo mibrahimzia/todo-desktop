@@ -1,0 +1,55 @@
+# NOTICE Template
+
+This project is available under the Apache License, Version 2.0 (the "License").
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+# Your Copyright Here
+
+# Third-Party Software Licensed Under Different Licenses
+
+# Include a section for each third-party component with its own license.
+# For each component:
+
+#   Component Name
+#   Version: X.Y.Z
+#   License: The license type (e.g., MIT, BSD 3-Clause)
+#   Project URL: https://example.com/project
+#   License File: Path to LICENSE file if located in a different place
+
+# Example for a standard library or common dependency:
+
+   # any_ledger
+   # Version: 2.1.2
+   # License: Apache License 2.0
+   # Project URL: https://gitlab.com/binary-org/any_ledger
+   # Description: A crate for interacting with various wallet implementations
+
+# To generate a complete NOTICE file for this project:
+
+   1. List all source code files, comments, and documentation.
+   2. For each source file, note the original author and year.
+   3. Identify all third-party dependencies (from Cargo.toml or go.mod).
+   4. For each dependency, record:
+      - Name and version
+      - License file location (e.g., licenses/openssl-3.0.11.txt)
+      - Minimal attribution text required by the license
+   5. Combine all information into a single NOTICE file.
+
+# Automated Generation (if applicable)
+
+# Tools like make-notice or copyright-hashes can help generate this file
+# from version control history or SPDX license directory.
+
+# Attribution Reminder
+
+# If you include this work in larger software, you must also include
+# a complete NOTICE file as required by Apache License 2.0 Section 4(d).
+# Do not remove this notice if you modify the code.
