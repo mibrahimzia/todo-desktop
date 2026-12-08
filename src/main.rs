@@ -680,6 +680,28 @@ enum UpdateMsg {
     ReadyToInstall(PathBuf),
 }
 
+/// Resolve the download URL for a release payload.
+///
+/// Prefers an explicit top-level `download_url` (e.g. a hosted `latest.json`),
+/// otherwise returns the first release asset whose URL ends in `.exe`, which is
+/// the shape the GitHub Releases API exposes.
+fn select_exe_asset(val: &Value) -> Option<String> {
+    if let Some(url) = val.get("download_url").and_then(|v| v.as_str()) {
+        return Some(url.to_string());
+    }
+    val.get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|asset| {
+                asset
+                    .get("browser_download_url")
+                    .and_then(|v| v.as_str())
+                    .filter(|url| url.ends_with(".exe"))
+                    .map(|url| url.to_string())
+            })
+        })
+}
+
 fn spawn_check_update(url: String) -> Receiver<UpdateMsg> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -696,26 +718,7 @@ fn spawn_check_update(url: String) -> Receiver<UpdateMsg> {
                         .and_then(|v| v.as_str())
                         .or_else(|| val.get("tag_name").and_then(|v| v.as_str()));
 
-                    let mut dl_url = val
-                        .get("download_url")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-
-                    if dl_url.is_none() {
-                        if let Some(assets) = val.get("assets").and_then(|a| a.as_array()) {
-                            for asset in assets {
-                                if let Some(u) = asset
-                                    .get("browser_download_url")
-                                    .and_then(|v| v.as_str())
-                                {
-                                    if u.ends_with(".exe") {
-                                        dl_url = Some(u.to_string());
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let dl_url = select_exe_asset(&val);
 
                     match (version_opt, dl_url) {
                         (Some(ver), Some(u)) => {
@@ -2594,6 +2597,36 @@ mod tests {
         assert!(is_newer_version("v1.0.0", "0.9.9"));
         assert!(!is_newer_version("0.2.0", "0.2.0"));
         assert!(!is_newer_version("0.1.9", "0.2.0"));
+    }
+
+    #[test]
+    fn test_select_exe_asset() {
+        // An explicit top-level download_url wins (e.g. a hosted latest.json).
+        let explicit = json!({
+            "download_url": "https://example.com/TODO.exe",
+            "assets": [{"browser_download_url": "https://example.com/other.exe"}]
+        });
+        assert_eq!(
+            select_exe_asset(&explicit).as_deref(),
+            Some("https://example.com/TODO.exe")
+        );
+
+        // Otherwise fall back to the first asset ending in .exe, skipping others.
+        let assets = json!({
+            "assets": [
+                {"browser_download_url": "https://example.com/TODO.msi"},
+                {"browser_download_url": "https://example.com/TODO.exe"},
+                {"browser_download_url": "https://example.com/setup.exe"}
+            ]
+        });
+        assert_eq!(
+            select_exe_asset(&assets).as_deref(),
+            Some("https://example.com/TODO.exe")
+        );
+
+        // No usable URL yields None.
+        assert_eq!(select_exe_asset(&json!({"assets": []})), None);
+        assert_eq!(select_exe_asset(&json!({})), None);
     }
 
     #[test]
