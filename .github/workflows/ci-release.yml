@@ -69,12 +69,13 @@ jobs:
       - name: Ensure WiX Toolset 3
         shell: pwsh
         run: |
-          if (Get-Command candle.exe -ErrorAction SilentlyContinue) { exit 0 }
-          choco install wixtoolset -y --no-progress
-          $wix = Get-ChildItem "C:\Program Files (x86)\WiX Toolset*" -Directory -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-          if (-not $wix) { throw "WiX Toolset 3 installation not found" }
-          Add-Content $env:GITHUB_PATH (Join-Path $wix.FullName "bin")
+          $wixDir = Join-Path $env:RUNNER_TEMP "wix314"
+          $zip = Join-Path $env:RUNNER_TEMP "wix314.zip"
+          $url = "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath $wixDir -Force
+          if (-not (Test-Path (Join-Path $wixDir "candle.exe"))) { throw "WiX 3.14 candle.exe not found after extraction" }
+          Add-Content $env:GITHUB_PATH $wixDir
 
       - name: Install cargo-wix
         run: cargo install cargo-wix --locked
