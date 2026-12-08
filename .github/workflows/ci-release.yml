@@ -96,10 +96,11 @@ jobs:
         run: |
           $ver = $env:RELEASE_TAG.Substring(1)
           $path = "wix\main.wxs"
-          $content = [System.IO.File]::ReadAllText($path)
+          $content = [System.IO.File]::ReadAllText($path).TrimStart([char]0xFEFF)
+          $content = $content -replace '^\s*<\?xml[^?]*\?>\r?\n?', ''
           $content = $content -replace "(?<=\s)Version='[^']*'", "Version='$ver'"
-          $content = $content -replace "encoding='[^']*'", "encoding='UTF-8'"
           [System.IO.File]::WriteAllText($path, $content, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "WiX source begins with: $([System.IO.File]::ReadLines($path) | Select-Object -First 1)"
 
       - name: Build release EXE
         run: cargo build --release
