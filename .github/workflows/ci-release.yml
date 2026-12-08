@@ -1,0 +1,106 @@
+﻿name: CI & Cross-Environment Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-contract:
+    name: Verify Feature Contract & Build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify governance docs and refusal triggers
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "AGENTS.md")) { throw "AGENTS.md missing" }
+          $stubs = Select-String -Path "src\*.rs" -Pattern "todo!\(|unimplemented!\("
+          if ($stubs) { throw "Stubbed code detected in src/: $stubs" }
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check all targets
+        run: cargo check --all-targets --verbose
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+      - name: Build release binary
+        run: cargo build --release --verbose
+
+  release:
+    needs: verify-contract
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Ensure WiX Toolset 3
+        shell: pwsh
+        run: |
+          if (Get-Command candle.exe -ErrorAction SilentlyContinue) { exit 0 }
+          choco install wixtoolset -y --no-progress
+          $wix = Get-ChildItem "C:\Program Files (x86)\WiX Toolset*" -Directory -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $wix) { throw "WiX Toolset 3 installation not found" }
+          Add-Content $env:GITHUB_PATH (Join-Path $wix.FullName "bin")
+
+      - name: Install cargo-wix
+        run: cargo install cargo-wix --locked
+
+      - name: Stamp tag version into installer manifest
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          (Get-Content "wix\main.wxs" -Raw) -replace "Version='[^']*'", "Version='$ver'" |
+            Set-Content "wix\main.wxs" -Encoding UTF8
+
+      - name: Build release EXE
+        run: cargo build --release
+
+      - name: Build MSI
+        run: cargo wix --nocapture
+
+      - name: Prepare release assets and latest.json
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          $repo = "${{ github.repository }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\release\TODO.exe" "dist\TODO.exe"
+          $msi = Get-ChildItem "target\wix\*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $msi) { throw "No MSI produced by cargo wix" }
+          Copy-Item $msi.FullName "dist\TODO.msi"
+          $manifest = [ordered]@{
+            version      = $ver
+            tag          = $tag
+            download_url = "https://github.com/$repo/releases/download/$tag/TODO.exe"
+            msi_url      = "https://github.com/$repo/releases/download/$tag/TODO.msi"
+          } | ConvertTo-Json
+          Set-Content -Path "dist\latest.json" -Value $manifest -Encoding UTF8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

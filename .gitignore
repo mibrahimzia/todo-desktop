@@ -1,0 +1,14 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Release staging
+/dist/
+*.msi
+
+# Local app data / editor cruft
+data.json
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
