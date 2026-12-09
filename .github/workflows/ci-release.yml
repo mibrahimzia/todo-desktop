@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing v* tag to build and publish (leave empty for verification only)
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -42,12 +47,16 @@ jobs:
 
   release:
     needs: verify-contract
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     runs-on: windows-latest
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -57,7 +66,9 @@ jobs:
       - name: Verify tag matches Cargo.toml version
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $releaseTag = $env:RELEASE_TAG
+          if (-not $releaseTag.StartsWith('v')) { throw "Release tag must start with v." }
+          $tag = $releaseTag.Substring(1)
           $match = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' |
             Select-Object -First 1
           if (-not $match) { throw "Could not read version from Cargo.toml" }
@@ -83,9 +94,13 @@ jobs:
       - name: Stamp tag version into installer manifest
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}".TrimStart('v')
-          (Get-Content "wix\main.wxs" -Raw) -replace "Version='[^']*'", "Version='$ver'" |
-            Set-Content "wix\main.wxs" -Encoding UTF8
+          $ver = $env:RELEASE_TAG.Substring(1)
+          $path = "wix\main.wxs"
+          $content = [System.IO.File]::ReadAllText($path).TrimStart([char]0xFEFF)
+          $content = $content -replace '^\s*<\?xml[^?]*\?>\r?\n?', ''
+          $content = $content -replace "(?<=\s)Version='[^']*'", "Version='$ver'"
+          [System.IO.File]::WriteAllText($path, $content, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "WiX source begins with: $([System.IO.File]::ReadLines($path) | Select-Object -First 1)"
 
       - name: Build release EXE
         run: cargo build --release
@@ -96,7 +111,7 @@ jobs:
       - name: Prepare release assets and latest.json
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $ver = $tag.TrimStart('v')
           $repo = "${{ github.repository }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -110,10 +125,12 @@ jobs:
             download_url = "https://github.com/$repo/releases/download/$tag/TODO.exe"
             msi_url      = "https://github.com/$repo/releases/download/$tag/TODO.msi"
           } | ConvertTo-Json
-          Set-Content -Path "dist\latest.json" -Value $manifest -Encoding UTF8
+          [System.IO.File]::WriteAllText("dist\latest.json", $manifest, [System.Text.UTF8Encoding]::new($false))
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          make_latest: true
           generate_release_notes: true

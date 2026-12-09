@@ -5,8 +5,9 @@ A minimalist Windows desktop checklist app with an Obsidian-inspired UI, custom 
 ## Features
 
 - Stacked list and large-tile layouts, in compact or detailed density.
-- Drag-and-drop task ordering, persisted immediately to disk.
+- Pointer-following drag-and-drop ordering with animated insertion gaps, persisted immediately to disk.
 - Dedicated add/edit pop-up windows with title, description, tag, and icon submit.
+- Subtle hover, press, dialog, and layout transitions; the supplied SVG is used for the app logo and window icon.
 - Tag filtering, search, theme modes, and custom accent palettes.
 - Aspect-ratio-preserving background images.
 - Clean JSON export through the native save dialog.
@@ -66,6 +67,7 @@ git push origin v0.2.1
 ```
 
 The release job fails if the tag does not match the `Cargo.toml` version, preventing an updater loop.
+To retry a release without moving its tag, manually dispatch the workflow on `main` and set `release_tag` to the existing tag (for example, `v0.2.1`). The workflow checks out that tag for the build and explicitly writes UTF-8 files without a byte-order mark.
 
 ## Contributing
 
