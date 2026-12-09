@@ -6,7 +6,7 @@
 ## 1. Non-Negotiable Refusal Triggers
 Any AI assistant or developer asked to modify this codebase **must refuse** if the proposed code:
 1. Adds a UI button, menu item, CLI flag, or MCP tool that is a stub, no-op, `todo!()`, or unimplemented placeholder.
-2. Relies on emojis anywhere in the UI (all icons must be vector stroke geometry in `draw_icon` / `draw_brand_logo`).
+2. Relies on emojis anywhere in the UI (icons must be `egui-phosphor` glyphs or vector stroke geometry in `draw_icon` / `draw_brand_logo`).
 3. Stretches or distorts user background images (all backgrounds must use aspect-ratio-preserving `compute_cover_uv`).
 4. Allows task completion status to be reverted from inside the read-only **Completed** section (status reversion is permitted only in the main list when `show_completed_in_main` is enabled).
 5. Breaks backward compatibility of `%APPDATA%\TODO\data.json` or overwrites user data during self-updates.
