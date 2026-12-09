@@ -1,1119 +1,169 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui;
-use egui::{
-    Align, Color32, CursorIcon, FontId, Frame, Id, Layout, Margin, Painter, Pos2, Rect, Rounding,
+mod mcp;
+mod models;
+mod theme;
+mod updater;
+
+use chrono::Local;
+use eframe::egui::{
+    self, Align, Color32, CursorIcon, FontId, Frame, Id, Layout, Margin, Pos2, Rect, Rounding,
     Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::io::{BufRead, Write};
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use egui_phosphor::regular as ph;
+use models::{
+    attachments_dir, build_export_json, data_file_path, load_store, save_store, truncate_chars,
+    AppStore, Attachment, ColorBand, DateFormatPreset, DensityMode, LayoutMode, ProfileData,
+    Subtask, Task, ThemeMode, ThemePreset, MAX_DESC_LEN, MAX_SUBTASKS, MAX_SUBTASK_DESC_LEN,
+    MAX_SUBTASK_TITLE_LEN, MAX_TITLE_LEN, MAX_URL_LEN,
+};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime};
+use theme::{compute_cover_uv, draw_brand_logo, generate_window_icon, Palette};
+use updater::{
+    apply_staged_update_and_relaunch, check_and_fire_notifications, spawn_check_update,
+    spawn_download_and_stage, UpdateInfo, UpdateMsg, APP_VERSION,
+};
 
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-// ============================================================================
-// Data Models & Persistence
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum LayoutMode {
-    List,
-    Grid,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SmartView {
+    All,
+    Deadlines,
+    Urgent,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum DensityMode {
-    Compact,
-    Detailed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum ThemeMode {
-    Dark,
-    Light,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Task {
-    id: u64,
-    title: String,
-    description: String,
-    tag: String,
-    completed: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ExportTaskItem {
-    title: String,
-    description: String,
-    tag: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AppData {
-    tasks: Vec<Task>,
-    tags: Vec<String>,
-    next_id: u64,
-    layout: LayoutMode,
-    density: DensityMode,
-    theme: ThemeMode,
-    show_completed_in_main: bool,
-    completed_section_open: bool,
-    bg_path: Option<String>,
-    bg_align_x: f32,
-    bg_align_y: f32,
-    bg_dim: f32,
-    #[serde(default = "default_update_url")]
-    update_manifest_url: String,
-}
-
-fn default_update_url() -> String {
-    "https://api.github.com/repos/mibrahimzia/todo-desktop/releases/latest".to_string()
-}
-
-impl Default for AppData {
-    fn default() -> Self {
-        Self {
-            tasks: vec![
-                Task {
-                    id: 1,
-                    title: "Review quarterly roadmap".into(),
-                    description: "Finalize deliverables and confirm sprint priorities.".into(),
-                    tag: "Work".into(),
-                    completed: false,
-                },
-                Task {
-                    id: 2,
-                    title: "Submit assignment draft".into(),
-                    description: "Proofread section 3 and export clean PDF.".into(),
-                    tag: "School".into(),
-                    completed: false,
-                },
-                Task {
-                    id: 3,
-                    title: "Backup workspace notes".into(),
-                    description: "Sync local vault before Friday.".into(),
-                    tag: "Personal".into(),
-                    completed: true,
-                },
-            ],
-            tags: vec![
-                "Work".into(),
-                "School".into(),
-                "Personal".into(),
-                "Priority".into(),
-            ],
-            next_id: 4,
-            layout: LayoutMode::List,
-            density: DensityMode::Detailed,
-            theme: ThemeMode::Dark,
-            show_completed_in_main: false,
-            completed_section_open: false,
-            bg_path: None,
-            bg_align_x: 0.5,
-            bg_align_y: 0.5,
-            bg_dim: 0.35,
-            update_manifest_url: default_update_url(),
-        }
-    }
-}
-
-fn data_file_path() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let base = PathBuf::from(appdata);
-        let dir = base.join("TODO");
-        let _ = std::fs::create_dir_all(&dir);
-        let target = dir.join("data.json");
-        // Migrate existing data from ObsidianCheck if present
-        if !target.exists() {
-            let legacy = base.join("ObsidianCheck").join("data.json");
-            if legacy.exists() {
-                let _ = std::fs::copy(&legacy, &target);
-            }
-        }
-        return target;
-    }
-    PathBuf::from("todo_data.json")
-}
-
-fn load_data() -> AppData {
-    let path = data_file_path();
-    if let Ok(content) = std::fs::read_to_string(&path) {
-        if let Ok(parsed) = serde_json::from_str::<AppData>(&content) {
-            return parsed;
-        }
-    }
-    AppData::default()
-}
-
-fn save_data(data: &AppData) {
-    let path = data_file_path();
-    if let Ok(json) = serde_json::to_string_pretty(data) {
-        let _ = std::fs::write(path, json);
-    }
-}
-
-fn build_export_json(tasks: &[Task]) -> Result<String, serde_json::Error> {
-    let items: Vec<ExportTaskItem> = tasks
-        .iter()
-        .map(|t| ExportTaskItem {
-            title: t.title.clone(),
-            description: t.description.clone(),
-            tag: t.tag.clone(),
-        })
-        .collect();
-    serde_json::to_string_pretty(&items)
-}
-
-// ============================================================================
-// Brand Logo Geometry (TBC Monogram) & Window Icon
-// ============================================================================
-
-fn draw_brand_logo(painter: &Painter, rect: Rect, primary: Color32, accent: Color32) {
-    let w = rect.width();
-    let h = rect.height();
-    let p = |nx: f32, ny: f32| Pos2::new(rect.left() + nx * w, rect.top() + ny * h);
-
-    painter.rect_filled(Rect::from_min_max(p(0.0, 0.0), p(0.72, 0.12)), Rounding::ZERO, primary);
-    painter.rect_filled(Rect::from_min_max(p(0.18, 0.12), p(0.30, 0.46)), Rounding::ZERO, primary);
-    painter.rect_filled(Rect::from_min_max(p(0.48, 0.0), p(0.60, 0.90)), Rounding::ZERO, primary);
-
-    let upper_b = [
-        p(0.70, 0.06),
-        p(0.86, 0.10),
-        p(0.92, 0.26),
-        p(0.86, 0.42),
-        p(0.70, 0.48),
-        p(0.48, 0.48),
-    ];
-    painter.add(egui::Shape::line(
-        upper_b.to_vec(),
-        Stroke::new((w * 0.12).max(1.5), primary),
-    ));
-
-    let lower_b = [
-        p(0.58, 0.48),
-        p(0.76, 0.48),
-        p(0.93, 0.56),
-        p(0.96, 0.72),
-        p(0.91, 0.88),
-        p(0.72, 0.94),
-        p(0.66, 0.94),
-    ];
-    painter.add(egui::Shape::line(
-        lower_b.to_vec(),
-        Stroke::new((w * 0.12).max(1.5), primary),
-    ));
-
-    let lower_c = [
-        p(0.48, 0.48),
-        p(0.24, 0.48),
-        p(0.09, 0.56),
-        p(0.06, 0.72),
-        p(0.10, 0.88),
-        p(0.26, 0.94),
-        p(0.68, 0.94),
-    ];
-    painter.add(egui::Shape::line(
-        lower_c.to_vec(),
-        Stroke::new((w * 0.12).max(1.5), accent),
-    ));
-}
-
-fn generate_window_icon() -> egui::IconData {
-    let sz = 32usize;
-    let mut rgba = vec![0u8; sz * sz * 4];
-    let set_px = |buf: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8| {
-        if x < sz && y < sz {
-            let i = (y * sz + x) * 4;
-            buf[i] = r;
-            buf[i + 1] = g;
-            buf[i + 2] = b;
-            buf[i + 3] = 255;
-        }
-    };
-
-    for y in 0..sz {
-        for x in 0..sz {
-            let nx = x as f32 / sz as f32;
-            let ny = y as f32 / sz as f32;
-            set_px(&mut rgba, x, y, 24, 26, 30);
-
-            let mx = (nx - 0.14) / 0.72;
-            let my = (ny - 0.14) / 0.72;
-            if (0.0..=1.0).contains(&mx) && (0.0..=1.0).contains(&my) {
-                let in_t_top = my < 0.14 && mx < 0.74;
-                let in_t_stem = (0.18..=0.31).contains(&mx) && my < 0.48;
-                let in_b_spine = (0.48..=0.61).contains(&mx) && my < 0.92;
-                let in_mid_bar = (0.44..=0.56).contains(&my) && (0.22..=0.78).contains(&mx);
-                let in_b_right_up = (0.76..=0.90).contains(&mx) && (0.08..=0.48).contains(&my);
-                let in_b_right_dn = (0.82..=0.96).contains(&mx) && (0.50..=0.92).contains(&my);
-                let in_c_left = (0.04..=0.18).contains(&mx) && (0.50..=0.92).contains(&my);
-                let in_bot = my > 0.86 && (0.14..=0.86).contains(&mx);
-
-                if in_c_left || (in_bot && mx < 0.66) {
-                    set_px(&mut rgba, x, y, 34, 211, 238);
-                } else if in_t_top
-                    || in_t_stem
-                    || in_b_spine
-                    || in_mid_bar
-                    || in_b_right_up
-                    || in_b_right_dn
-                    || in_bot
-                {
-                    set_px(&mut rgba, x, y, 238, 240, 244);
-                }
-            }
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: sz as u32,
-        height: sz as u32,
-    }
-}
-
-// ============================================================================
-// Obsidian-Inspired Minimalist Palette
-// ============================================================================
-
-struct Palette {
-    bg: Color32,
-    surface: Color32,
-    surface_solid: Color32,
-    surface_hover: Color32,
-    border: Color32,
-    text: Color32,
-    text_muted: Color32,
-    win_blue: Color32,
-    cyan: Color32,
-    tag_bg: Color32,
-    tag_text: Color32,
-    input_bg: Color32,
-}
-
-impl Palette {
-    fn from_theme(theme: ThemeMode, has_bg: bool) -> Self {
-        match theme {
-            ThemeMode::Dark => Self {
-                bg: Color32::from_rgb(22, 23, 26),
-                surface: if has_bg {
-                    Color32::from_rgba_unmultiplied(30, 32, 36, 226)
-                } else {
-                    Color32::from_rgb(33, 35, 40)
-                },
-                surface_solid: Color32::from_rgb(30, 32, 36),
-                surface_hover: if has_bg {
-                    Color32::from_rgba_unmultiplied(40, 43, 49, 238)
-                } else {
-                    Color32::from_rgb(42, 44, 51)
-                },
-                border: Color32::from_rgb(56, 60, 69),
-                text: Color32::from_rgb(236, 238, 241),
-                text_muted: Color32::from_rgb(146, 152, 163),
-                win_blue: Color32::from_rgb(0, 120, 212),
-                cyan: Color32::from_rgb(34, 211, 238),
-                tag_bg: Color32::from_rgba_unmultiplied(0, 120, 212, 38),
-                tag_text: Color32::from_rgb(110, 218, 245),
-                input_bg: Color32::from_rgb(24, 26, 30),
-            },
-            ThemeMode::Light => Self {
-                bg: Color32::from_rgb(245, 246, 248),
-                surface: if has_bg {
-                    Color32::from_rgba_unmultiplied(250, 251, 253, 232)
-                } else {
-                    Color32::from_rgb(255, 255, 255)
-                },
-                surface_solid: Color32::from_rgb(252, 252, 253),
-                surface_hover: if has_bg {
-                    Color32::from_rgba_unmultiplied(240, 243, 247, 242)
-                } else {
-                    Color32::from_rgb(241, 243, 246)
-                },
-                border: Color32::from_rgb(208, 214, 222),
-                text: Color32::from_rgb(28, 31, 36),
-                text_muted: Color32::from_rgb(100, 108, 120),
-                win_blue: Color32::from_rgb(0, 120, 212),
-                cyan: Color32::from_rgb(6, 152, 178),
-                tag_bg: Color32::from_rgba_unmultiplied(0, 120, 212, 22),
-                tag_text: Color32::from_rgb(0, 102, 184),
-                input_bg: Color32::from_rgb(246, 248, 250),
-            },
-        }
-    }
-}
-
-// ============================================================================
-// Crisp Minimalist Vector Icons (Zero Emojis)
-// ============================================================================
-
-#[derive(Clone, Copy)]
-enum Icon {
-    List,
-    Grid,
-    Compact,
-    Detailed,
-    Sun,
-    Moon,
-    Settings,
-    Send,
-    Trash,
-    Edit,
-    ChevronRight,
-    ChevronDown,
-    Check,
-    Lock,
-}
-
-fn draw_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
-    let r = size * 0.5;
-    let s = Stroke::new(1.5, color);
-    match icon {
-        Icon::List => {
-            for dy in [-0.55, 0.0, 0.55] {
-                let y = center.y + dy * r;
-                painter.circle_filled(Pos2::new(center.x - r * 0.72, y), 1.3, color);
-                painter.line_segment(
-                    [Pos2::new(center.x - r * 0.3, y), Pos2::new(center.x + r * 0.85, y)],
-                    s,
-                );
-            }
-        }
-        Icon::Grid => {
-            let box_sz = r * 0.78;
-            let gap = r * 0.18;
-            for &(dx, dy) in &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let min = Pos2::new(
-                    center.x + if dx < 0.0 { -gap - box_sz } else { gap },
-                    center.y + if dy < 0.0 { -gap - box_sz } else { gap },
-                );
-                painter.rect_stroke(
-                    Rect::from_min_size(min, Vec2::splat(box_sz)),
-                    Rounding::same(2.0),
-                    s,
-                );
-            }
-        }
-        Icon::Compact => {
-            for dy in [-0.5, 0.0, 0.5] {
-                let y = center.y + dy * r;
-                painter.line_segment(
-                    [Pos2::new(center.x - r * 0.8, y), Pos2::new(center.x + r * 0.8, y)],
-                    s,
-                );
-            }
-        }
-        Icon::Detailed => {
-            let top = Rect::from_min_max(
-                Pos2::new(center.x - r * 0.82, center.y - r * 0.78),
-                Pos2::new(center.x + r * 0.82, center.y - r * 0.1),
-            );
-            painter.rect_stroke(top, Rounding::same(2.0), s);
-            painter.line_segment(
-                [
-                    Pos2::new(center.x - r * 0.82, center.y + r * 0.32),
-                    Pos2::new(center.x + r * 0.82, center.y + r * 0.32),
-                ],
-                s,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(center.x - r * 0.82, center.y + r * 0.72),
-                    Pos2::new(center.x + r * 0.3, center.y + r * 0.72),
-                ],
-                s,
-            );
-        }
-        Icon::Sun => {
-            painter.circle_stroke(center, r * 0.42, s);
-            for i in 0..8 {
-                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
-                let (sin, cos) = ang.sin_cos();
-                painter.line_segment(
-                    [
-                        Pos2::new(center.x + cos * r * 0.68, center.y + sin * r * 0.68),
-                        Pos2::new(center.x + cos * r * 0.95, center.y + sin * r * 0.95),
-                    ],
-                    s,
-                );
-            }
-        }
-        Icon::Moon => {
-            let mut pts: Vec<Pos2> = Vec::with_capacity(30);
-            let outer_r = r * 0.82;
-            let start_ang = -1.15f32;
-            let end_ang = 2.65f32;
-            let steps = 16;
-            for i in 0..=steps {
-                let t = i as f32 / steps as f32;
-                let a = start_ang + t * (end_ang - start_ang);
-                pts.push(Pos2::new(
-                    center.x + a.cos() * outer_r,
-                    center.y + a.sin() * outer_r,
-                ));
-            }
-            let inner_center = Pos2::new(center.x + r * 0.38, center.y - r * 0.28);
-            let inner_r = r * 0.68;
-            let in_start = 1.92f32;
-            let in_end = 3.92f32;
-            for i in 0..=12 {
-                let t = i as f32 / 12.0;
-                let a = in_start + t * (in_end - in_start);
-                pts.push(Pos2::new(
-                    inner_center.x + a.cos() * inner_r,
-                    inner_center.y + a.sin() * inner_r,
-                ));
-            }
-            painter.add(egui::Shape::closed_line(pts, s));
-        }
-        Icon::Settings => {
-            let rows = [(-0.55, -0.25), (0.0, 0.35), (0.55, -0.1)];
-            for &(dy, kx) in &rows {
-                let y = center.y + dy * r;
-                painter.line_segment(
-                    [Pos2::new(center.x - r * 0.85, y), Pos2::new(center.x + r * 0.85, y)],
-                    s,
-                );
-                painter.circle_filled(Pos2::new(center.x + kx * r, y), 2.3, color);
-            }
-        }
-        Icon::Send => {
-            let tip = Pos2::new(center.x + r * 0.88, center.y);
-            let top_left = Pos2::new(center.x - r * 0.78, center.y - r * 0.72);
-            let mid_notch = Pos2::new(center.x - r * 0.36, center.y);
-            let bot_left = Pos2::new(center.x - r * 0.78, center.y + r * 0.72);
-            let outline = vec![tip, top_left, mid_notch, bot_left];
-            painter.add(egui::Shape::closed_line(outline, Stroke::new(1.6, color)));
-            painter.line_segment([mid_notch, tip], Stroke::new(1.4, color));
-        }
-        Icon::Trash => {
-            painter.line_segment(
-                [
-                    Pos2::new(center.x - r * 0.75, center.y - r * 0.45),
-                    Pos2::new(center.x + r * 0.75, center.y - r * 0.45),
-                ],
-                s,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(center.x - r * 0.28, center.y - r * 0.75),
-                    Pos2::new(center.x + r * 0.28, center.y - r * 0.75),
-                ],
-                s,
-            );
-            let body = Rect::from_min_max(
-                Pos2::new(center.x - r * 0.55, center.y - r * 0.45),
-                Pos2::new(center.x + r * 0.55, center.y + r * 0.78),
-            );
-            painter.rect_stroke(body, Rounding::same(1.5), s);
-        }
-        Icon::Edit => {
-            painter.line_segment(
-                [
-                    Pos2::new(center.x - r * 0.65, center.y + r * 0.65),
-                    Pos2::new(center.x + r * 0.55, center.y - r * 0.55),
-                ],
-                Stroke::new(1.8, color),
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(center.x + r * 0.3, center.y - r * 0.8),
-                    Pos2::new(center.x + r * 0.8, center.y - r * 0.3),
-                ],
-                s,
-            );
-        }
-        Icon::ChevronRight => {
-            let pts = vec![
-                Pos2::new(center.x - r * 0.25, center.y - r * 0.55),
-                Pos2::new(center.x + r * 0.35, center.y),
-                Pos2::new(center.x - r * 0.25, center.y + r * 0.55),
-            ];
-            painter.add(egui::Shape::line(pts, s));
-        }
-        Icon::ChevronDown => {
-            let pts = vec![
-                Pos2::new(center.x - r * 0.55, center.y - r * 0.25),
-                Pos2::new(center.x, center.y + r * 0.35),
-                Pos2::new(center.x + r * 0.55, center.y - r * 0.25),
-            ];
-            painter.add(egui::Shape::line(pts, s));
-        }
-        Icon::Check => {
-            let pts = vec![
-                Pos2::new(center.x - r * 0.55, center.y + r * 0.05),
-                Pos2::new(center.x - r * 0.12, center.y + r * 0.48),
-                Pos2::new(center.x + r * 0.6, center.y - r * 0.42),
-            ];
-            painter.add(egui::Shape::line(pts, Stroke::new(2.0, color)));
-        }
-        Icon::Lock => {
-            let body = Rect::from_min_max(
-                Pos2::new(center.x - r * 0.55, center.y - r * 0.05),
-                Pos2::new(center.x + r * 0.55, center.y + r * 0.72),
-            );
-            painter.rect_stroke(body, Rounding::same(2.0), s);
-            let arch = Rect::from_min_max(
-                Pos2::new(center.x - r * 0.34, center.y - r * 0.68),
-                Pos2::new(center.x + r * 0.34, center.y - r * 0.05),
-            );
-            painter.rect_stroke(arch, Rounding::same(3.0), s);
-        }
-    }
-}
-
-fn draw_drag_grip(
-    ui: &mut Ui,
-    id_salt: impl std::hash::Hash,
-    color: Color32,
-    hover_color: Color32,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(14.0, 22.0), Sense::click_and_drag());
-    let dot_col = if resp.hovered() || resp.dragged() {
-        ui.ctx().set_cursor_icon(CursorIcon::Grab);
-        hover_color
-    } else {
-        color
-    };
-    let cx = rect.center().x;
-    let cy = rect.center().y;
-    for &dx in &[-2.4, 2.4] {
-        for &dy in &[-4.5, 0.0, 4.5] {
-            ui.painter()
-                .circle_filled(Pos2::new(cx + dx, cy + dy), 1.35, dot_col);
-        }
-    }
-    let _ = id_salt;
-    resp.on_hover_text("Drag to reorder")
-}
-
-fn icon_button(
-    ui: &mut Ui,
-    icon: Icon,
-    tooltip: &str,
-    active: bool,
-    pal: &Palette,
-) -> egui::Response {
-    let size = Vec2::splat(30.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let bg = if active {
-        Color32::from_rgba_unmultiplied(pal.win_blue.r(), pal.win_blue.g(), pal.win_blue.b(), 44)
-    } else if resp.hovered() {
-        pal.surface_hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    let fg = if active {
-        pal.cyan
-    } else if resp.hovered() {
-        pal.text
-    } else {
-        pal.text_muted
-    };
-    ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
-    if active {
-        ui.painter()
-            .rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0, pal.win_blue));
-    }
-    draw_icon(ui.painter(), rect.center(), 15.0, icon, fg);
-    resp.on_hover_text(tooltip)
-}
-
-// ============================================================================
-// Aspect-Ratio Preserving Cover UV Math & Semantic Version Comparison
-// ============================================================================
-
-fn compute_cover_uv(img_aspect: f32, target_aspect: f32, align_x: f32, align_y: f32) -> Rect {
-    if img_aspect <= 0.0 || target_aspect <= 0.0 {
-        return Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
-    }
-    if img_aspect > target_aspect {
-        let uv_w = (target_aspect / img_aspect).clamp(0.01, 1.0);
-        let u_min = (align_x - uv_w * 0.5).clamp(0.0, 1.0 - uv_w);
-        Rect::from_min_max(Pos2::new(u_min, 0.0), Pos2::new(u_min + uv_w, 1.0))
-    } else {
-        let uv_h = (img_aspect / target_aspect).clamp(0.01, 1.0);
-        let v_min = (align_y - uv_h * 0.5).clamp(0.0, 1.0 - uv_h);
-        Rect::from_min_max(Pos2::new(0.0, v_min), Pos2::new(1.0, v_min + uv_h))
-    }
-}
-
-fn is_newer_version(remote: &str, local: &str) -> bool {
-    let parse = |s: &str| -> Vec<u32> {
-        s.trim_start_matches('v')
-            .split('.')
-            .filter_map(|p| p.parse::<u32>().ok())
-            .collect()
-    };
-    let r = parse(remote);
-    let l = parse(local);
-    for i in 0..r.len().max(l.len()) {
-        let rv = *r.get(i).unwrap_or(&0);
-        let lv = *l.get(i).unwrap_or(&0);
-        if rv > lv {
-            return true;
-        }
-        if rv < lv {
-            return false;
-        }
-    }
-    false
-}
-
-// ============================================================================
-// Seamless Auto-Updater
-// ============================================================================
-
-#[derive(Clone)]
-struct UpdateInfo {
-    version: String,
-    download_url: String,
-}
-
-enum UpdateMsg {
-    UpToDate,
-    Available(UpdateInfo),
-    Error(String),
-    ReadyToInstall(PathBuf),
-}
-
-/// Resolve the download URL for a release payload.
-///
-/// Prefers an explicit top-level `download_url` (e.g. a hosted `latest.json`),
-/// otherwise returns the first release asset whose URL ends in `.exe`, which is
-/// the shape the GitHub Releases API exposes.
-fn select_exe_asset(val: &Value) -> Option<String> {
-    if let Some(url) = val.get("download_url").and_then(|v| v.as_str()) {
-        return Some(url.to_string());
-    }
-    val.get("assets")
-        .and_then(|v| v.as_array())
-        .and_then(|assets| {
-            assets.iter().find_map(|asset| {
-                asset
-                    .get("browser_download_url")
-                    .and_then(|v| v.as_str())
-                    .filter(|url| url.ends_with(".exe"))
-                    .map(|url| url.to_string())
-            })
-        })
-}
-
-fn spawn_check_update(url: String) -> Receiver<UpdateMsg> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let resp = ureq::get(&url)
-            .set("User-Agent", "TODO-Updater")
-            .set("Accept", "application/json")
-            .call();
-
-        match resp {
-            Ok(r) => match r.into_json::<Value>() {
-                Ok(val) => {
-                    let version_opt = val
-                        .get("version")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| val.get("tag_name").and_then(|v| v.as_str()));
-
-                    let dl_url = select_exe_asset(&val);
-
-                    match (version_opt, dl_url) {
-                        (Some(ver), Some(u)) => {
-                            if is_newer_version(ver, APP_VERSION) {
-                                let _ = tx.send(UpdateMsg::Available(UpdateInfo {
-                                    version: ver.trim_start_matches('v').to_string(),
-                                    download_url: u,
-                                }));
-                            } else {
-                                let _ = tx.send(UpdateMsg::UpToDate);
-                            }
-                        }
-                        _ => {
-                            let _ = tx.send(UpdateMsg::Error(
-                                "Manifest missing version or .exe download_url.".into(),
-                            ));
-                        }
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(UpdateMsg::Error(format!("Invalid JSON response: {}", e)));
-                }
-            },
-            Err(e) => {
-                let _ = tx.send(UpdateMsg::Error(format!("Update check failed: {}", e)));
-            }
-        }
-    });
-    rx
-}
-
-fn spawn_download_and_stage(url: String) -> Receiver<UpdateMsg> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let resp = ureq::get(&url)
-            .set("User-Agent", "TODO-Updater")
-            .call();
-        match resp {
-            Ok(r) => {
-                let mut reader = r.into_reader();
-                let mut bytes = Vec::new();
-                if let Err(e) = std::io::Read::read_to_end(&mut reader, &mut bytes) {
-                    let _ = tx.send(UpdateMsg::Error(format!("Download interrupted: {}", e)));
-                    return;
-                }
-                if bytes.len() < 100_000 {
-                    let _ = tx.send(UpdateMsg::Error(
-                        "Downloaded binary was unexpectedly small; aborted.".into(),
-                    ));
-                    return;
-                }
-                let staged = std::env::temp_dir().join("TODO_update.exe");
-                if let Err(e) = std::fs::write(&staged, &bytes) {
-                    let _ = tx.send(UpdateMsg::Error(format!("Could not stage update: {}", e)));
-                    return;
-                }
-                let _ = tx.send(UpdateMsg::ReadyToInstall(staged));
-            }
-            Err(e) => {
-                let _ = tx.send(UpdateMsg::Error(format!("Download failed: {}", e)));
-            }
-        }
-    });
-    rx
-}
-
-fn apply_staged_update_and_relaunch(staged_exe: &std::path::Path) -> std::io::Result<()> {
-    let current_exe = std::env::current_exe()?;
-    let pid = std::process::id();
-    let script_path = std::env::temp_dir().join("todo_update_swap.ps1");
-
-    let script = format!(
-        r#"
-$ErrorActionPreference = 'SilentlyContinue'
-while (Get-Process -Id {pid}) {{ Start-Sleep -Milliseconds 150 }}
-Start-Sleep -Milliseconds 250
-Copy-Item -Path "{staged}" -Destination "{target}" -Force
-Remove-Item -Path "{staged}" -Force
-Start-Process -FilePath "{target}"
-"#,
-        pid = pid,
-        staged = staged_exe.display(),
-        target = current_exe.display()
-    );
-    std::fs::write(&script_path, script)?;
-
-    std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            &script_path.to_string_lossy(),
-        ])
-        .spawn()?;
-
-    std::process::exit(0);
-}
-
-// ============================================================================
-// Built-In Model Context Protocol (MCP) JSON-RPC 2.0 Server (--mcp)
-// ============================================================================
-
-fn run_mcp_server() {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-
-    for line in stdin.lock().lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(response) = mcp_response(&req) else {
-            continue;
-        };
-        if let Ok(out) = serde_json::to_string(&response) {
-            let _ = writeln!(stdout, "{}", out);
-            let _ = stdout.flush();
-        }
-    }
-}
-
-fn mcp_response(req: &Value) -> Option<Value> {
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-
-    let req_id = id?;
-
-    let result = match method {
-            "initialize" => json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "todo-mcp",
-                    "version": APP_VERSION
-                }
-            }),
-            "tools/list" => json!({
-                "tools": [
-                    {
-                        "name": "list_tasks",
-                        "description": "List all checklist tasks with id, title, description, tag, and completed status.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "tag": { "type": "string", "description": "Optional tag filter" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "add_task",
-                        "description": "Add a new task to TODO.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "title": { "type": "string" },
-                                "description": { "type": "string" },
-                                "tag": { "type": "string" }
-                            },
-                            "required": ["title"]
-                        }
-                    },
-                    {
-                        "name": "update_task",
-                        "description": "Update an existing task's title, description, or tag.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "integer" },
-                                "title": { "type": "string" },
-                                "description": { "type": "string" },
-                                "tag": { "type": "string" }
-                            },
-                            "required": ["id"]
-                        }
-                    },
-                    {
-                        "name": "toggle_task",
-                        "description": "Toggle a task's completed status by id.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": { "id": { "type": "integer" } },
-                            "required": ["id"]
-                        }
-                    },
-                    {
-                        "name": "delete_task",
-                        "description": "Delete a task by id.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": { "id": { "type": "integer" } },
-                            "required": ["id"]
-                        }
-                    },
-                    {
-                        "name": "export_tasks_json",
-                        "description": "Export tasks in clean JSON format with title, description, and tag.",
-                        "inputSchema": { "type": "object", "properties": {} }
-                    }
-                ]
-            }),
-            "tools/call" => {
-                let params = req.get("params").cloned().unwrap_or(json!({}));
-                let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let mut data = load_data();
-
-                let text_out = match tool_name {
-                    "list_tasks" => {
-                        let tag_filter = args.get("tag").and_then(|t| t.as_str());
-                        let filtered: Vec<&Task> = data
-                            .tasks
-                            .iter()
-                            .filter(|t| tag_filter.map_or(true, |tf| t.tag == tf))
-                            .collect();
-                        serde_json::to_string_pretty(&filtered).unwrap_or_default()
-                    }
-                    "add_task" => {
-                        let title = args
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if title.is_empty() {
-                            "Error: title cannot be empty".into()
-                        } else {
-                            let desc = args
-                                .get("description")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            let tag = args
-                                .get("tag")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| {
-                                    data.tags.first().cloned().unwrap_or_else(|| "Personal".into())
-                                });
-                            if !tag.is_empty() && !data.tags.contains(&tag) {
-                                data.tags.push(tag.clone());
-                            }
-                            let t = Task {
-                                id: data.next_id,
-                                title,
-                                description: desc,
-                                tag,
-                                completed: false,
-                            };
-                            data.next_id += 1;
-                            data.tasks.insert(0, t.clone());
-                            save_data(&data);
-                            serde_json::to_string_pretty(&t).unwrap_or_default()
-                        }
-                    }
-                    "update_task" => {
-                        let id = args.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                        if let Some(t) = data.tasks.iter_mut().find(|t| t.id == id) {
-                            if let Some(title) = args.get("title").and_then(|v| v.as_str()) {
-                                if !title.trim().is_empty() {
-                                    t.title = title.trim().to_string();
-                                }
-                            }
-                            if let Some(desc) = args.get("description").and_then(|v| v.as_str()) {
-                                t.description = desc.trim().to_string();
-                            }
-                            if let Some(tag) = args.get("tag").and_then(|v| v.as_str()) {
-                                t.tag = tag.trim().to_string();
-                            }
-                            let res = serde_json::to_string_pretty(&t).unwrap_or_default();
-                            save_data(&data);
-                            res
-                        } else {
-                            format!("Error: task id {} not found", id)
-                        }
-                    }
-                    "toggle_task" => {
-                        let id = args.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                        if let Some(t) = data.tasks.iter_mut().find(|t| t.id == id) {
-                            t.completed = !t.completed;
-                            let res = serde_json::to_string_pretty(&t).unwrap_or_default();
-                            save_data(&data);
-                            res
-                        } else {
-                            format!("Error: task id {} not found", id)
-                        }
-                    }
-                    "delete_task" => {
-                        let id = args.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let before = data.tasks.len();
-                        data.tasks.retain(|t| t.id != id);
-                        if data.tasks.len() < before {
-                            save_data(&data);
-                            format!("Deleted task {}", id)
-                        } else {
-                            format!("Error: task id {} not found", id)
-                        }
-                    }
-                    "export_tasks_json" => build_export_json(&data.tasks).unwrap_or_default(),
-                    _ => format!("Unknown tool: {}", tool_name),
-                };
-
-                json!({
-                    "content": [{ "type": "text", "text": text_out }]
-                })
-            }
-            _ => json!({}),
-        };
-
-    Some(json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "result": result
-    }))
-}
-
-// ============================================================================
-// Main GUI Application State
-// ============================================================================
 
 enum TaskAction {
     Toggle(u64),
+    ToggleSubtask(u64, u64),
     Delete(u64),
     Edit(u64),
 }
 
-struct ChecklistApp {
-    data: AppData,
-    selected_tag_filter: String,
-    last_disk_sync: Instant,
-    last_known_mtime: Option<SystemTime>,
-
-    show_add_modal: bool,
-    new_title: String,
-    new_desc: String,
-    new_tag: String,
-
+struct TaskFormState {
     editing_id: Option<u64>,
-    edit_title: String,
-    edit_desc: String,
-    edit_tag: String,
+    title: String,
+    description: String,
+    tag: String,
+    inline_new_tag: String,
+    deadline_input: String,
+    completed_at_input: String,
+    is_completed: bool,
+    custom_band_id: Option<String>,
+    urls: Vec<String>,
+    new_url_input: String,
+    attachments: Vec<Attachment>,
+    subtasks: Vec<Subtask>,
+    new_subtask_title: String,
+    new_subtask_desc: String,
+    form_error: Option<String>,
+}
 
+impl Default for TaskFormState {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            title: String::new(),
+            description: String::new(),
+            tag: "Personal".into(),
+            inline_new_tag: String::new(),
+            deadline_input: String::new(),
+            completed_at_input: String::new(),
+            is_completed: false,
+            custom_band_id: None,
+            urls: Vec::new(),
+            new_url_input: String::new(),
+            attachments: Vec::new(),
+            subtasks: Vec::new(),
+            new_subtask_title: String::new(),
+            new_subtask_desc: String::new(),
+            form_error: None,
+        }
+    }
+}
+
+struct TodoApp {
+    store: AppStore,
+    sidebar_open: bool,
+    smart_view: SmartView,
+    selected_tag_filter: String,
+    search_query: String,
+
+    // Startup / New Profile Modal
+    show_profile_modal: bool,
+    new_profile_name: String,
+
+    // New / Edit Task Pop-up Modal
+    show_task_modal: bool,
+    form: TaskFormState,
+
+    // Drag & Drop Reorder
     dragging_task_id: Option<u64>,
     drag_over_task_id: Option<u64>,
     drag_insert_after: bool,
 
+    // Settings, Color Bands & Updates
     show_settings: bool,
-    new_custom_tag: String,
+    new_band_name: String,
+    new_band_rgb: [u8; 3],
+    new_band_hex: String,
+    dev_override_unlocked: bool,
+    dev_override_input: String,
     export_status: Option<String>,
     update_rx: Option<Receiver<UpdateMsg>>,
     update_status: String,
     available_update: Option<UpdateInfo>,
     updating_in_progress: bool,
 
+    // Background & Sync Timers
     bg_texture: Option<TextureHandle>,
     bg_img_size: Option<[usize; 2]>,
+    bg_loaded_path: Option<String>,
     bg_error: Option<String>,
+    last_disk_sync: Instant,
+    last_notif_check: Instant,
+    last_known_mtime: Option<SystemTime>,
 }
 
-impl ChecklistApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let data = load_data();
-        let default_tag = data
-            .tags
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "Personal".into());
+impl TodoApp {
+    fn new(cc: &eframe::CreationContext<'_>, forced_profile: Option<String>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        cc.egui_ctx.set_fonts(fonts);
+
+        let mut store = load_store();
+        let show_picker = if let Some(pid) = forced_profile {
+            if store.profiles.iter().any(|p| p.id == pid) {
+                store.active_profile_id = pid;
+            }
+            false
+        } else {
+            store.show_profile_picker_on_start
+        };
+
         let mtime = std::fs::metadata(data_file_path())
             .ok()
             .and_then(|m| m.modified().ok());
+        let dev_in = store.dev_update_override.clone().unwrap_or_default();
 
         let mut app = Self {
-            data,
+            store,
+            sidebar_open: true,
+            smart_view: SmartView::All,
             selected_tag_filter: "All".into(),
-            last_disk_sync: Instant::now(),
-            last_known_mtime: mtime,
-            show_add_modal: false,
-            new_title: String::new(),
-            new_desc: String::new(),
-            new_tag: default_tag,
-            editing_id: None,
-            edit_title: String::new(),
-            edit_desc: String::new(),
-            edit_tag: String::new(),
+            search_query: String::new(),
+            show_profile_modal: show_picker,
+            new_profile_name: String::new(),
+            show_task_modal: false,
+            form: TaskFormState::default(),
             dragging_task_id: None,
             drag_over_task_id: None,
             drag_insert_after: false,
             show_settings: false,
-            new_custom_tag: String::new(),
+            new_band_name: String::new(),
+            new_band_rgb: [220, 53, 69],
+            new_band_hex: "#DC3545".into(),
+            dev_override_unlocked: false,
+            dev_override_input: dev_in,
             export_status: None,
             update_rx: None,
             update_status: format!("Current version: v{}", APP_VERSION),
@@ -1121,16 +171,18 @@ impl ChecklistApp {
             updating_in_progress: false,
             bg_texture: None,
             bg_img_size: None,
+            bg_loaded_path: None,
             bg_error: None,
+            last_disk_sync: Instant::now(),
+            last_notif_check: Instant::now(),
+            last_known_mtime: mtime,
         };
-        if let Some(path) = app.data.bg_path.clone() {
-            app.load_background(&cc.egui_ctx, &path);
-        }
+        app.sync_background_texture(&cc.egui_ctx);
         app
     }
 
     fn persist(&mut self) {
-        save_data(&self.data);
+        save_store(&self.store);
         self.last_known_mtime = std::fs::metadata(data_file_path())
             .ok()
             .and_then(|m| m.modified().ok());
@@ -1145,47 +197,58 @@ impl ChecklistApp {
             if let Ok(mtime) = meta.modified() {
                 if self.last_known_mtime != Some(mtime) {
                     self.last_known_mtime = Some(mtime);
-                    let disk_data = load_data();
-                    self.data.tasks = disk_data.tasks;
-                    self.data.tags = disk_data.tags;
-                    self.data.next_id = disk_data.next_id;
+                    let disk = load_store();
+                    let active = self.store.active_profile_id.clone();
+                    self.store.profiles = disk.profiles;
+                    self.store.color_bands = disk.color_bands;
+                    if self.store.profiles.iter().any(|p| p.id == active) {
+                        self.store.active_profile_id = active;
+                    }
                 }
             }
         }
     }
 
-    fn load_background(&mut self, ctx: &egui::Context, path: &str) {
-        match image::open(path) {
-            Ok(img) => {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                    size,
-                    rgba.as_flat_samples().as_slice(),
-                );
-                let tex = ctx.load_texture("user_bg", color_image, TextureOptions::LINEAR);
-                self.bg_texture = Some(tex);
-                self.bg_img_size = Some(size);
-                self.bg_error = None;
-            }
-            Err(e) => {
-                self.bg_texture = None;
-                self.bg_img_size = None;
-                self.bg_error = Some(format!("Could not load image: {}", e));
+    fn sync_background_texture(&mut self, ctx: &egui::Context) {
+        let wanted = self.store.active_profile().bg_path.clone();
+        if wanted == self.bg_loaded_path {
+            return;
+        }
+        self.bg_loaded_path = wanted.clone();
+        self.bg_texture = None;
+        self.bg_img_size = None;
+        self.bg_error = None;
+
+        if let Some(path) = wanted {
+            match image::open(&path) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                        size,
+                        rgba.as_flat_samples().as_slice(),
+                    );
+                    self.bg_texture =
+                        Some(ctx.load_texture("profile_bg", color_img, TextureOptions::LINEAR));
+                    self.bg_img_size = Some(size);
+                }
+                Err(e) => {
+                    self.bg_error = Some(format!("Failed to load background: {}", e));
+                }
             }
         }
     }
 
-    fn apply_egui_visuals(&self, ctx: &egui::Context, pal: &Palette) {
-        let mut visuals = match self.data.theme {
+    fn apply_visuals(&self, ctx: &egui::Context, pal: &Palette) {
+        let mut visuals = match self.store.theme_mode {
             ThemeMode::Dark => egui::Visuals::dark(),
             ThemeMode::Light => egui::Visuals::light(),
         };
         visuals.panel_fill = Color32::TRANSPARENT;
         visuals.window_fill = pal.surface_solid;
         visuals.window_stroke = Stroke::new(1.0, pal.border);
-        visuals.window_rounding = Rounding::same(12.0);
-        visuals.selection.bg_fill = pal.win_blue;
+        visuals.window_rounding = Rounding::same(10.0);
+        visuals.selection.bg_fill = pal.accent;
         visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text);
         visuals.widgets.inactive.bg_fill = pal.input_bg;
@@ -1193,8 +256,8 @@ impl ChecklistApp {
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text);
         visuals.widgets.hovered.bg_fill = pal.surface_hover;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.win_blue);
-        visuals.widgets.active.bg_fill = pal.win_blue;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
+        visuals.widgets.active.bg_fill = pal.accent;
         visuals.extreme_bg_color = pal.input_bg;
         ctx.set_visuals(visuals);
     }
@@ -1204,90 +267,494 @@ impl ChecklistApp {
         let painter = ctx.layer_painter(egui::LayerId::background());
         painter.rect_filled(screen, Rounding::ZERO, pal.bg);
 
+        let prof = self.store.active_profile();
         if let (Some(tex), Some([w, h])) = (&self.bg_texture, self.bg_img_size) {
             let img_aspect = w as f32 / (h.max(1) as f32);
             let win_aspect = screen.width() / screen.height().max(1.0);
-            let uv = compute_cover_uv(
-                img_aspect,
-                win_aspect,
-                self.data.bg_align_x,
-                self.data.bg_align_y,
-            );
+            let uv = compute_cover_uv(img_aspect, win_aspect, prof.bg_align_x, prof.bg_align_y);
             painter.image(tex.id(), screen, uv, Color32::WHITE);
 
-            if self.data.bg_dim > 0.01 {
-                let alpha = (self.data.bg_dim.clamp(0.0, 0.85) * 255.0) as u8;
-                let scrim = match self.data.theme {
-                    ThemeMode::Dark => Color32::from_rgba_unmultiplied(16, 17, 20, alpha),
-                    ThemeMode::Light => Color32::from_rgba_unmultiplied(245, 246, 248, alpha),
-                };
-                painter.rect_filled(screen, Rounding::ZERO, scrim);
+            if prof.bg_dim > 0.01 {
+                let alpha = (prof.bg_dim.clamp(0.0, 0.85) * 255.0) as u8;
+                let c = prof.bg_dim_color;
+                painter.rect_filled(
+                    screen,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], alpha),
+                );
             }
         }
     }
 
-    fn send_icon_submit_button(ui: &mut Ui, tooltip: &str, pal: &Palette) -> bool {
-        let btn_size = Vec2::new(46.0, 32.0);
-        let (rect, resp) = ui.allocate_exact_size(btn_size, Sense::click());
-        let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
-        let fill = Color32::from_rgb(
-            (pal.win_blue.r() as f32 + hover_t * 14.0).min(255.0) as u8,
-            (pal.win_blue.g() as f32 + hover_t * 18.0).min(255.0) as u8,
-            (pal.win_blue.b() as f32 + hover_t * 22.0).min(255.0) as u8,
+    fn ph_button(
+        ui: &mut Ui,
+        glyph: &str,
+        tooltip: &str,
+        active: bool,
+        pal: &Palette,
+    ) -> egui::Response {
+        let size = Vec2::splat(30.0);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let bg = if active {
+            Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 44)
+        } else if resp.hovered() {
+            pal.surface_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let fg = if active {
+            pal.highlight
+        } else if resp.hovered() {
+            pal.text
+        } else {
+            pal.text_muted
+        };
+        ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+        if active {
+            ui.painter()
+                .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0, pal.accent));
+        }
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(16.0),
+            fg,
         );
-        ui.painter().rect_filled(rect, Rounding::same(7.0), fill);
-        draw_icon(ui.painter(), rect.center(), 16.0, Icon::Send, Color32::WHITE);
-        resp.on_hover_text(tooltip).clicked()
+        resp.on_hover_text(tooltip)
     }
 
-    fn render_add_task_modal(&mut self, ctx: &egui::Context, pal: &Palette) {
-        if !self.show_add_modal {
+    fn open_new_task_modal(&mut self) {
+        let default_tag = self
+            .store
+            .active_profile()
+            .tags
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Personal".into());
+        self.form = TaskFormState {
+            tag: default_tag,
+            ..Default::default()
+        };
+        self.show_task_modal = true;
+    }
+
+    fn open_edit_task_modal(&mut self, task: &Task) {
+        let fmt = self.store.date_format;
+        self.form = TaskFormState {
+            editing_id: Some(task.id),
+            title: task.title.clone(),
+            description: task.description.clone(),
+            tag: task.tag.clone(),
+            inline_new_tag: String::new(),
+            deadline_input: task
+                .deadline
+                .as_deref()
+                .map(|d| fmt.format_iso(d))
+                .unwrap_or_default(),
+            completed_at_input: task
+                .completed_at
+                .as_deref()
+                .map(|d| fmt.format_iso(d))
+                .unwrap_or_default(),
+            is_completed: task.completed,
+            custom_band_id: task.custom_band_id.clone(),
+            urls: task.urls.clone(),
+            new_url_input: String::new(),
+            attachments: task.attachments.clone(),
+            subtasks: task.subtasks.clone(),
+            new_subtask_title: String::new(),
+            new_subtask_desc: String::new(),
+            form_error: None,
+        };
+        self.show_task_modal = true;
+    }
+
+    fn paste_clipboard_image_into_form(&mut self) {
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            self.form.form_error = Some("Clipboard unavailable.".into());
+            return;
+        };
+        match cb.get_image() {
+            Ok(img_data) => {
+                if let Some(rgba) = image::RgbaImage::from_raw(
+                    img_data.width as u32,
+                    img_data.height as u32,
+                    img_data.bytes.into_owned(),
+                ) {
+                    let fname = format!("paste_{}.png", Local::now().timestamp_millis());
+                    let path = attachments_dir().join(&fname);
+                    if rgba.save(&path).is_ok() {
+                        self.form.attachments.push(Attachment {
+                            name: fname,
+                            path: path.to_string_lossy().to_string(),
+                        });
+                        self.form.form_error = None;
+                    } else {
+                        self.form.form_error = Some("Could not save pasted image.".into());
+                    }
+                }
+            }
+            Err(_) => {
+                self.form.form_error = Some("No image found in clipboard.".into());
+            }
+        }
+    }
+
+    fn render_task_modal(&mut self, ctx: &egui::Context, pal: &Palette) {
+        if !self.show_task_modal {
             return;
         }
-        let mut open = self.show_add_modal;
-        let mut submit_clicked = false;
+        // Support Ctrl+V image paste while modal is open
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V)) {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if cb.get_image().is_ok() {
+                    self.paste_clipboard_image_into_form();
+                }
+            }
+        }
 
-        egui::Window::new("New Task")
+        let mut open = self.show_task_modal;
+        let mut submit_clicked = false;
+        let modal_title = if self.form.editing_id.is_some() {
+            "Edit Task"
+        } else {
+            "New Task"
+        };
+
+        egui::Window::new(modal_title)
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
-            .default_width(350.0)
+            .resizable(true)
+            .default_width(410.0)
+            .max_height(ctx.screen_rect().height() - 48.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("Title").size(12.5).color(pal.text_muted));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_title)
-                        .hint_text("Enter task title...")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(8.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    // Title with explicit character counter
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Title").strong().size(12.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}/{}",
+                                    self.form.title.chars().count(),
+                                    MAX_TITLE_LEN
+                                ))
+                                .size(11.0)
+                                .color(pal.text_muted),
+                            );
+                        });
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.form.title)
+                            .char_limit(MAX_TITLE_LEN)
+                            .hint_text("Enter task title...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
 
-                ui.label(
-                    egui::RichText::new("Description")
-                        .size(12.5)
-                        .color(pal.text_muted),
-                );
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.new_desc)
-                        .hint_text("Enter task details (optional)...")
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(10.0);
+                    // Description with explicit character counter
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Description").strong().size(12.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}/{}",
+                                    self.form.description.chars().count(),
+                                    MAX_DESC_LEN
+                                ))
+                                .size(11.0)
+                                .color(pal.text_muted),
+                            );
+                        });
+                    });
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.form.description)
+                            .char_limit(MAX_DESC_LEN)
+                            .hint_text("Task details (optional)...")
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Tag:").size(12.5).color(pal.text_muted));
-                    egui::ComboBox::from_id_salt("modal_new_tag")
-                        .width(120.0)
-                        .selected_text(&self.new_tag)
-                        .show_ui(ui, |ui| {
-                            for t in &self.data.tags {
-                                ui.selectable_value(&mut self.new_tag, t.clone(), t);
+                    // Deadline + Optional Completed Date (locked unless completed)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} Deadline:", ph::CALENDAR))
+                                .size(12.5)
+                                .color(pal.text_muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form.deadline_input)
+                                .hint_text(self.store.date_format.label())
+                                .desired_width(210.0),
+                        );
+                    });
+
+                    if self.form.is_completed {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Completed Date:")
+                                    .size(12.5)
+                                    .color(pal.highlight),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.completed_at_input)
+                                    .hint_text(self.store.date_format.label())
+                                    .desired_width(190.0),
+                            );
+                        });
+                    }
+                    ui.add_space(8.0);
+
+                    // Tag Dropdown (with inline "+ Create Tag" directly inside the dropdown) + Color Band
+                    ui.horizontal(|ui| {
+                        ui.label("Tag:");
+                        let mut tags_snapshot = self.store.active_profile().tags.clone();
+                        let mut created_tag: Option<String> = None;
+
+                        egui::ComboBox::from_id_salt("modal_tag_dropdown")
+                            .width(130.0)
+                            .selected_text(&self.form.tag)
+                            .show_ui(ui, |ui| {
+                                for t in &tags_snapshot {
+                                    ui.selectable_value(&mut self.form.tag, t.clone(), t);
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.form.inline_new_tag)
+                                            .hint_text("New tag...")
+                                            .desired_width(86.0),
+                                    );
+                                    if ui.button(ph::PLUS).clicked() {
+                                        let clean = self.form.inline_new_tag.trim().to_string();
+                                        if !clean.is_empty() {
+                                            created_tag = Some(clean);
+                                            self.form.inline_new_tag.clear();
+                                        }
+                                    }
+                                });
+                            });
+                        if let Some(new_t) = created_tag {
+                            if !tags_snapshot.contains(&new_t) {
+                                tags_snapshot.push(new_t.clone());
+                                self.store.active_profile_mut().tags = tags_snapshot;
+                                self.persist();
+                            }
+                            self.form.tag = new_t;
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label("Band:");
+                        let selected_band_label = self
+                            .form
+                            .custom_band_id
+                            .as_deref()
+                            .and_then(|id| self.store.color_bands.iter().find(|b| b.id == id))
+                            .map(|b| b.name.as_str())
+                            .unwrap_or("Auto (Status)");
+
+                        egui::ComboBox::from_id_salt("modal_band_dropdown")
+                            .width(135.0)
+                            .selected_text(selected_band_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.form.custom_band_id,
+                                    None,
+                                    "Auto (Status)",
+                                );
+                                for b in &self.store.color_bands {
+                                    let col = Color32::from_rgb(b.rgb[0], b.rgb[1], b.rgb[2]);
+                                    ui.selectable_value(
+                                        &mut self.form.custom_band_id,
+                                        Some(b.id.clone()),
+                                        egui::RichText::new(&b.name).color(col),
+                                    );
+                                }
+                            });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Clickable URLs (2048 chars room)
+                    ui.label(
+                        egui::RichText::new(format!("{} Links / URLs (max {} chars)", ph::LINK, MAX_URL_LEN))
+                            .strong()
+                            .size(12.5),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form.new_url_input)
+                                .char_limit(MAX_URL_LEN)
+                                .hint_text("https://...")
+                                .desired_width(ui.available_width() - 42.0),
+                        );
+                        if ui.button(ph::PLUS).on_hover_text("Add URL").clicked() {
+                            let u = self.form.new_url_input.trim().to_string();
+                            if !u.is_empty() {
+                                self.form.urls.push(truncate_chars(&u, MAX_URL_LEN));
+                                self.form.new_url_input.clear();
+                            }
+                        }
+                    });
+                    let mut rm_url: Option<usize> = None;
+                    for (i, u) in self.form.urls.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.link(truncate_chars(u, 44)).clicked() {
+                                let _ = open::that(u);
+                            }
+                            if ui.small_button(ph::X).clicked() {
+                                rm_url = Some(i);
                             }
                         });
+                    }
+                    if let Some(i) = rm_url {
+                        self.form.urls.remove(i);
+                    }
 
+                    ui.add_space(6.0);
+                    // Attachments (File Picker + Ctrl+V Clipboard Paste)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} Attachments", ph::PAPERCLIP))
+                                .strong()
+                                .size(12.5),
+                        );
+                        if ui.button("Attach File...").clicked() {
+                            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                let name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "file".into());
+                                self.form.attachments.push(Attachment {
+                                    name,
+                                    path: path.to_string_lossy().to_string(),
+                                });
+                            }
+                        }
+                        if ui
+                            .button("Paste Image (Ctrl+V)")
+                            .on_hover_text("Or press Ctrl+V anywhere in this window")
+                            .clicked()
+                        {
+                            self.paste_clipboard_image_into_form();
+                        }
+                    });
+                    let mut rm_att: Option<usize> = None;
+                    for (i, att) in self.form.attachments.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.link(&att.name).clicked() {
+                                let _ = open::that(&att.path);
+                            }
+                            if ui.small_button(ph::X).clicked() {
+                                rm_att = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = rm_att {
+                        self.form.attachments.remove(i);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Subtasks (Hard Cap: 25)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Subtasks ({}/{})",
+                                self.form.subtasks.len(),
+                                MAX_SUBTASKS
+                            ))
+                            .strong()
+                            .size(12.5),
+                        );
+                    });
+                    if self.form.subtasks.len() < MAX_SUBTASKS {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.new_subtask_title)
+                                    .char_limit(MAX_SUBTASK_TITLE_LEN)
+                                    .hint_text("Subtask title (max 100)...")
+                                    .desired_width(ui.available_width() - 42.0),
+                            );
+                            if ui.button(ph::PLUS).on_hover_text("Add subtask").clicked() {
+                                let st_t = self.form.new_subtask_title.trim().to_string();
+                                if !st_t.is_empty() {
+                                    let nid = self
+                                        .form
+                                        .subtasks
+                                        .iter()
+                                        .map(|s| s.id)
+                                        .max()
+                                        .unwrap_or(0)
+                                        + 1;
+                                    self.form.subtasks.push(Subtask {
+                                        id: nid,
+                                        title: truncate_chars(&st_t, MAX_SUBTASK_TITLE_LEN),
+                                        description: truncate_chars(
+                                            self.form.new_subtask_desc.trim(),
+                                            MAX_SUBTASK_DESC_LEN,
+                                        ),
+                                        completed: false,
+                                    });
+                                    self.form.new_subtask_title.clear();
+                                    self.form.new_subtask_desc.clear();
+                                }
+                            }
+                        });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form.new_subtask_desc)
+                                .char_limit(MAX_SUBTASK_DESC_LEN)
+                                .hint_text("Subtask description (optional, max 300)...")
+                                .desired_width(f32::INFINITY),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Maximum 25 subtasks reached.")
+                                .size(11.5)
+                                .color(pal.highlight),
+                        );
+                    }
+
+                    let mut rm_st: Option<usize> = None;
+                    for (i, st) in self.form.subtasks.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut st.completed, &st.title);
+                            if ui.small_button(ph::X).clicked() {
+                                rm_st = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = rm_st {
+                        self.form.subtasks.remove(i);
+                    }
+
+                    if let Some(err) = &self.form.form_error {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(err).color(Color32::from_rgb(230, 80, 80)));
+                    }
+
+                    ui.add_space(10.0);
+                    // Send-icon-only Submit Button (no text inside, not triggered by Enter key)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if Self::send_icon_submit_button(ui, "Add task to list", pal) {
+                        let btn_size = Vec2::new(48.0, 32.0);
+                        let (rect, resp) = ui.allocate_exact_size(btn_size, Sense::click());
+                        ui.painter().rect_filled(rect, Rounding::same(7.0), pal.accent);
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            ph::PAPER_PLANE_RIGHT,
+                            FontId::proportional(17.0),
+                            Color32::WHITE,
+                        );
+                        if resp.on_hover_text("Save task to list").clicked() {
                             submit_clicked = true;
                         }
                     });
@@ -1295,92 +762,174 @@ impl ChecklistApp {
             });
 
         if submit_clicked {
-            let title = self.new_title.trim();
-            if !title.is_empty() {
-                let task = Task {
-                    id: self.data.next_id,
-                    title: title.to_string(),
-                    description: self.new_desc.trim().to_string(),
-                    tag: self.new_tag.clone(),
-                    completed: false,
-                };
-                self.data.next_id += 1;
-                self.data.tasks.insert(0, task);
-                self.new_title.clear();
-                self.new_desc.clear();
-                self.show_add_modal = false;
-                self.persist();
+            let clean_title = self.form.title.trim();
+            if clean_title.is_empty() {
+                self.form.form_error = Some("Title is required.".into());
+                return;
             }
+            let fmt = self.store.date_format;
+            let parsed_dl = if self.form.deadline_input.trim().is_empty() {
+                None
+            } else {
+                match fmt.parse_user_input(&self.form.deadline_input) {
+                    Some(v) => Some(v),
+                    None => {
+                        self.form.form_error = Some(format!(
+                            "Invalid deadline format. Expected e.g. {}",
+                            fmt.label()
+                        ));
+                        return;
+                    }
+                }
+            };
+
+            let parsed_completed_at = if self.form.is_completed
+                && !self.form.completed_at_input.trim().is_empty()
+            {
+                fmt.parse_user_input(&self.form.completed_at_input)
+            } else {
+                None
+            };
+
+            let prof = self.store.active_profile_mut();
+            if let Some(eid) = self.form.editing_id {
+                if let Some(t) = prof.tasks.iter_mut().find(|t| t.id == eid) {
+                    t.title = truncate_chars(clean_title, MAX_TITLE_LEN);
+                    t.description = truncate_chars(self.form.description.trim(), MAX_DESC_LEN);
+                    t.tag = self.form.tag.clone();
+                    t.deadline = parsed_dl;
+                    if t.completed && parsed_completed_at.is_some() {
+                        t.completed_at = parsed_completed_at;
+                    }
+                    t.custom_band_id = self.form.custom_band_id.clone();
+                    t.urls = self.form.urls.clone();
+                    t.attachments = self.form.attachments.clone();
+                    t.subtasks = self.form.subtasks.clone();
+                    t.notified_before = false;
+                    t.notified_at = false;
+                }
+            } else {
+                let id = prof.next_id;
+                prof.next_id += 1;
+                prof.tasks.insert(
+                    0,
+                    Task {
+                        id,
+                        title: truncate_chars(clean_title, MAX_TITLE_LEN),
+                        description: truncate_chars(self.form.description.trim(), MAX_DESC_LEN),
+                        tag: self.form.tag.clone(),
+                        completed: false,
+                        created_at: Local::now().to_rfc3339(),
+                        deadline: parsed_dl,
+                        completed_at: None,
+                        custom_band_id: self.form.custom_band_id.clone(),
+                        urls: self.form.urls.clone(),
+                        attachments: self.form.attachments.clone(),
+                        subtasks: self.form.subtasks.clone(),
+                        notified_before: false,
+                        notified_at: false,
+                    },
+                );
+            }
+            self.show_task_modal = false;
+            self.persist();
         } else {
-            self.show_add_modal = open;
+            self.show_task_modal = open;
         }
     }
 
-    fn render_edit_modal(&mut self, ctx: &egui::Context, pal: &Palette) {
-        let Some(edit_id) = self.editing_id else {
+    fn render_profile_modal(&mut self, ctx: &egui::Context, pal: &Palette) {
+        if !self.show_profile_modal {
             return;
-        };
-        let mut open = true;
-        let mut save_clicked = false;
-
-        egui::Window::new("Edit Task")
+        }
+        let mut open = self.show_profile_modal;
+        egui::Window::new("Select or Create Checklist Profile")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(350.0)
+            .default_width(340.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("Title").size(12.5).color(pal.text_muted));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.edit_title)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(8.0);
-
                 ui.label(
-                    egui::RichText::new("Description")
+                    egui::RichText::new("Choose an existing workspace or start a clean canvas:")
                         .size(12.5)
                         .color(pal.text_muted),
                 );
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.edit_desc)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(10.0);
+                ui.add_space(6.0);
 
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Tag:").size(12.5).color(pal.text_muted));
-                    egui::ComboBox::from_id_salt("modal_edit_tag")
-                        .width(120.0)
-                        .selected_text(&self.edit_tag)
-                        .show_ui(ui, |ui| {
-                            for t in &self.data.tags {
-                                ui.selectable_value(&mut self.edit_tag, t.clone(), t);
+                let profiles_snap: Vec<(String, String, usize)> = self
+                    .store
+                    .profiles
+                    .iter()
+                    .map(|p| (p.id.clone(), p.name.clone(), p.tasks.len()))
+                    .collect();
+
+                for (pid, pname, count) in profiles_snap {
+                    let active = pid == self.store.active_profile_id;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(active, format!("{}  ({} tasks)", pname, count))
+                            .clicked()
+                        {
+                            self.store.active_profile_id = pid.clone();
+                            self.selected_tag_filter = "All".into();
+                            self.show_profile_modal = false;
+                            self.persist();
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button(ph::ARROW_SQUARE_OUT)
+                                .on_hover_text("Open in a separate window")
+                                .clicked()
+                            {
+                                if let Ok(exe) = std::env::current_exe() {
+                                    let _ = std::process::Command::new(exe)
+                                        .args(["--profile", &pid])
+                                        .spawn();
+                                }
                             }
                         });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if Self::send_icon_submit_button(ui, "Save changes", pal) {
-                            save_clicked = true;
-                        }
                     });
-                });
-            });
-
-        if save_clicked {
-            if let Some(task) = self.data.tasks.iter_mut().find(|t| t.id == edit_id) {
-                if !self.edit_title.trim().is_empty() {
-                    task.title = self.edit_title.trim().to_string();
                 }
-                task.description = self.edit_desc.trim().to_string();
-                task.tag = self.edit_tag.clone();
-            }
-            self.editing_id = None;
-            self.persist();
-        } else if !open {
-            self.editing_id = None;
-        }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_profile_name)
+                            .hint_text("New checklist name...")
+                            .desired_width(210.0),
+                    );
+                    if ui.button("Create").clicked() {
+                        let clean = self.new_profile_name.trim().to_string();
+                        if !clean.is_empty() {
+                            let pid = format!("profile_{}", Local::now().timestamp_millis());
+                            self.store
+                                .profiles
+                                .push(ProfileData::new(pid.clone(), clean));
+                            self.store.active_profile_id = pid;
+                            self.new_profile_name.clear();
+                            self.selected_tag_filter = "All".into();
+                            self.show_profile_modal = false;
+                            self.persist();
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(
+                        &mut self.store.show_profile_picker_on_start,
+                        "Show profile picker on startup",
+                    )
+                    .changed()
+                {
+                    self.persist();
+                }
+            });
+        self.show_profile_modal = open;
     }
 
     fn render_task_card(
@@ -1388,26 +937,26 @@ impl ChecklistApp {
         ui: &mut Ui,
         task: &Task,
         pal: &Palette,
-        allow_status_toggle: bool,
-        allow_drag_reorder: bool,
+        allow_toggle: bool,
+        allow_drag: bool,
         tile_size: Option<Vec2>,
         actions: &mut Vec<TaskAction>,
     ) {
         let is_grid = tile_size.is_some();
-        let is_detailed = self.data.density == DensityMode::Detailed;
-        let is_being_dragged = self.dragging_task_id == Some(task.id);
-
-        let stroke_col = if is_being_dragged {
-            pal.cyan
-        } else {
-            pal.border
-        };
+        let is_detailed = self.store.density == DensityMode::Detailed;
+        let is_dragging = self.dragging_task_id == Some(task.id);
+        let band = task.effective_band(&self.store.color_bands).clone();
+        let band_col = Color32::from_rgb(band.rgb[0], band.rgb[1], band.rgb[2]);
+        let date_fmt = self.store.date_format;
 
         let card_resp = Frame::none()
             .fill(pal.surface)
-            .stroke(Stroke::new(if is_being_dragged { 1.5 } else { 1.0 }, stroke_col))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::symmetric(8.0, 10.0))
+            .stroke(Stroke::new(
+                if is_dragging { 1.6 } else { 1.0 },
+                if is_dragging { pal.highlight } else { pal.border },
+            ))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(8.0, 9.0))
             .show(ui, |ui| {
                 if let Some(sz) = tile_size {
                     ui.set_min_size(sz);
@@ -1416,146 +965,229 @@ impl ChecklistApp {
                     ui.set_width(ui.available_width());
                 }
 
-                if is_grid {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            if allow_drag_reorder {
-                                let g_left = draw_drag_grip(
-                                    ui,
-                                    ("grip_l", task.id),
-                                    pal.text_muted,
-                                    pal.cyan,
-                                );
-                                if g_left.drag_started() {
-                                    self.dragging_task_id = Some(task.id);
-                                }
-                            }
-                            self.render_checkbox(ui, task, pal, allow_status_toggle, actions);
+                // Left color-band bar
+                let bar_rect = Rect::from_min_size(
+                    Pos2::new(ui.min_rect().left() - 8.0, ui.min_rect().top() - 4.0),
+                    Vec2::new(3.5, if is_grid { 36.0 } else { 24.0 }),
+                );
+                ui.painter()
+                    .rect_filled(bar_rect, Rounding::same(2.0), band_col);
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if allow_drag_reorder {
-                                    let g_right = draw_drag_grip(
-                                        ui,
-                                        ("grip_r", task.id),
-                                        pal.text_muted,
-                                        pal.cyan,
-                                    );
-                                    if g_right.drag_started() {
-                                        self.dragging_task_id = Some(task.id);
-                                    }
-                                }
-                                if icon_button(ui, Icon::Trash, "Delete task", false, pal).clicked()
-                                {
-                                    actions.push(TaskAction::Delete(task.id));
-                                }
-                                if icon_button(ui, Icon::Edit, "Edit task", false, pal).clicked() {
-                                    actions.push(TaskAction::Edit(task.id));
-                                }
-                            });
-                        });
-
-                        ui.add_space(6.0);
-                        let mut title_rt = egui::RichText::new(&task.title)
-                            .size(14.5)
-                            .strong()
-                            .color(if task.completed {
-                                pal.text_muted
-                            } else {
-                                pal.text
-                            });
-                        if task.completed {
-                            title_rt = title_rt.strikethrough();
-                        }
-                        ui.add(egui::Label::new(title_rt).wrap());
-
-                        if is_detailed && !task.description.is_empty() {
-                            ui.add_space(4.0);
-                            ui.add(
+                ui.horizontal_top(|ui| {
+                    if allow_drag {
+                        let g = ui
+                            .add(
                                 egui::Label::new(
-                                    egui::RichText::new(&task.description)
-                                        .size(12.5)
+                                    egui::RichText::new(ph::DOTS_SIX_VERTICAL)
+                                        .size(15.0)
                                         .color(pal.text_muted),
                                 )
-                                .wrap(),
+                                .sense(Sense::click_and_drag()),
+                            )
+                            .on_hover_text("Drag to reorder");
+                        if g.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                        }
+                        if g.drag_started() {
+                            self.dragging_task_id = Some(task.id);
+                        }
+                    }
+
+                    // Checkbox with smooth animation
+                    let chk_sense = if allow_toggle {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    };
+                    let (crect, cresp) = ui.allocate_exact_size(Vec2::splat(20.0), chk_sense);
+                    let anim_t = ui.ctx().animate_bool_with_time(
+                        Id::new(("chk", task.id)),
+                        task.completed,
+                        0.15,
+                    );
+                    if anim_t > 0.01 {
+                        let base = if allow_toggle { band_col } else { pal.text_muted };
+                        ui.painter().circle_filled(
+                            crect.center(),
+                            8.5 * (0.7 + 0.3 * anim_t),
+                            Color32::from_rgba_unmultiplied(
+                                base.r(),
+                                base.g(),
+                                base.b(),
+                                (255.0 * anim_t) as u8,
+                            ),
+                        );
+                        if anim_t > 0.5 {
+                            ui.painter().text(
+                                crect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                ph::CHECK,
+                                FontId::proportional(11.0),
+                                Color32::WHITE,
                             );
                         }
+                    } else {
+                        ui.painter().circle_stroke(
+                            crect.center(),
+                            8.5,
+                            Stroke::new(
+                                1.5,
+                                if cresp.hovered() && allow_toggle {
+                                    pal.highlight
+                                } else {
+                                    pal.text_muted
+                                },
+                            ),
+                        );
+                    }
+                    if allow_toggle && cresp.clicked() {
+                        actions.push(TaskAction::Toggle(task.id));
+                    }
 
-                        if !task.tag.is_empty() {
-                            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                                self.render_tag_pill(ui, &task.tag, pal);
-                            });
-                        }
-                    });
-                } else {
-                    ui.horizontal_top(|ui| {
-                        if allow_drag_reorder {
-                            let g_left =
-                                draw_drag_grip(ui, ("grip_l", task.id), pal.text_muted, pal.cyan);
-                            if g_left.drag_started() {
-                                self.dragging_task_id = Some(task.id);
+                    // Title + Metadata + Subtasks + Links
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 86.0).max(60.0));
+                        ui.horizontal_wrapped(|ui| {
+                            let mut rt = egui::RichText::new(&task.title)
+                                .size(14.0)
+                                .color(if task.completed { pal.text_muted } else { pal.text });
+                            if task.completed {
+                                rt = rt.strikethrough();
                             }
-                        }
+                            ui.label(rt);
+                        });
 
-                        self.render_checkbox(ui, task, pal, allow_status_toggle, actions);
-                        ui.add_space(4.0);
-
-                        ui.vertical(|ui| {
-                            ui.set_width((ui.available_width() - 88.0).max(70.0));
-                            ui.horizontal_wrapped(|ui| {
-                                let mut title_rt = egui::RichText::new(&task.title)
-                                    .size(14.5)
-                                    .color(if task.completed {
-                                        pal.text_muted
+                        // Secondary metadata line (Microsoft To Do style)
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                egui::RichText::new(&task.tag)
+                                    .size(11.0)
+                                    .color(pal.tag_text),
+                            );
+                            if let Some(dl) = &task.deadline {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {}",
+                                        ph::CALENDAR,
+                                        date_fmt.format_iso(dl)
+                                    ))
+                                    .size(11.0)
+                                    .color(if task.is_overdue() {
+                                        Color32::from_rgb(235, 95, 85)
                                     } else {
-                                        pal.text
-                                    });
-                                if task.completed {
-                                    title_rt = title_rt.strikethrough();
-                                }
-                                ui.label(title_rt);
-                                if !task.tag.is_empty() {
-                                    self.render_tag_pill(ui, &task.tag, pal);
-                                }
-                            });
+                                        pal.text_muted
+                                    }),
+                                );
+                            }
+                            if !task.subtasks.is_empty() {
+                                let done_st = task.subtasks.iter().filter(|s| s.completed).count();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}/{} steps",
+                                        done_st,
+                                        task.subtasks.len()
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.text_muted),
+                                );
+                            }
+                            if !task.attachments.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {}",
+                                        ph::PAPERCLIP,
+                                        task.attachments.len()
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.text_muted),
+                                );
+                            }
+                        });
 
-                            if is_detailed && !task.description.is_empty() {
-                                ui.add_space(3.0);
+                        if is_detailed {
+                            if !task.description.is_empty() {
+                                ui.add_space(2.0);
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&task.description)
-                                            .size(12.5)
+                                            .size(12.0)
                                             .color(pal.text_muted),
                                     )
                                     .wrap(),
                                 );
                             }
-                        });
-
-                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                            if allow_drag_reorder {
-                                let g_right = draw_drag_grip(
-                                    ui,
-                                    ("grip_r", task.id),
-                                    pal.text_muted,
-                                    pal.cyan,
-                                );
-                                if g_right.drag_started() {
-                                    self.dragging_task_id = Some(task.id);
+                            if !task.urls.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for u in &task.urls {
+                                        if ui
+                                            .link(
+                                                egui::RichText::new(format!(
+                                                    "{} {}",
+                                                    ph::LINK,
+                                                    truncate_chars(u, 28)
+                                                ))
+                                                .size(11.0),
+                                            )
+                                            .clicked()
+                                        {
+                                            let _ = open::that(u);
+                                        }
+                                    }
+                                });
+                            }
+                            if !task.subtasks.is_empty() && !is_grid {
+                                ui.add_space(2.0);
+                                for st in &task.subtasks {
+                                    ui.horizontal(|ui| {
+                                        let mut checked = st.completed;
+                                        if ui
+                                            .add_enabled(
+                                                allow_toggle,
+                                                egui::Checkbox::new(&mut checked, &st.title),
+                                            )
+                                            .changed()
+                                        {
+                                            actions.push(TaskAction::ToggleSubtask(task.id, st.id));
+                                        }
+                                    });
                                 }
                             }
-                            if icon_button(ui, Icon::Trash, "Delete task", false, pal).clicked() {
-                                actions.push(TaskAction::Delete(task.id));
-                            }
-                            if icon_button(ui, Icon::Edit, "Edit task", false, pal).clicked() {
-                                actions.push(TaskAction::Edit(task.id));
-                            }
-                        });
+                        }
                     });
-                }
+
+                    // Right-side actions + right `:::` drag handle
+                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                        if allow_drag {
+                            let g = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(ph::DOTS_SIX_VERTICAL)
+                                            .size(15.0)
+                                            .color(pal.text_muted),
+                                    )
+                                    .sense(Sense::click_and_drag()),
+                                )
+                                .on_hover_text("Drag to reorder");
+                            if g.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                            }
+                            if g.drag_started() {
+                                self.dragging_task_id = Some(task.id);
+                            }
+                        }
+                        if Self::ph_button(ui, ph::TRASH, "Delete", false, pal).clicked() {
+                            actions.push(TaskAction::Delete(task.id));
+                        }
+                        if Self::ph_button(ui, ph::PENCIL_SIMPLE, "Edit", false, pal).clicked() {
+                            actions.push(TaskAction::Edit(task.id));
+                        }
+                    });
+                });
             })
             .response;
 
-        if allow_drag_reorder {
+        if allow_drag {
             if let Some(drag_id) = self.dragging_task_id {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                 if drag_id != task.id {
@@ -1568,8 +1200,7 @@ impl ChecklistApp {
                             };
                             self.drag_over_task_id = Some(task.id);
                             self.drag_insert_after = after;
-
-                            let indicator_stroke = Stroke::new(2.5, pal.cyan);
+                            let stroke = Stroke::new(2.5, pal.highlight);
                             if is_grid {
                                 let x = if after {
                                     card_resp.rect.right() + 3.0
@@ -1581,7 +1212,7 @@ impl ChecklistApp {
                                         Pos2::new(x, card_resp.rect.top()),
                                         Pos2::new(x, card_resp.rect.bottom()),
                                     ],
-                                    indicator_stroke,
+                                    stroke,
                                 );
                             } else {
                                 let y = if after {
@@ -1594,7 +1225,7 @@ impl ChecklistApp {
                                         Pos2::new(card_resp.rect.left(), y),
                                         Pos2::new(card_resp.rect.right(), y),
                                     ],
-                                    indicator_stroke,
+                                    stroke,
                                 );
                             }
                         }
@@ -1604,128 +1235,33 @@ impl ChecklistApp {
         }
     }
 
-    fn render_checkbox(
-        &self,
-        ui: &mut Ui,
-        task: &Task,
-        pal: &Palette,
-        allow_toggle: bool,
-        actions: &mut Vec<TaskAction>,
-    ) {
-        let sense = if allow_toggle {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), sense);
-        let center = rect.center();
-        let radius = 9.0;
-
-        let anim_t = ui.ctx().animate_bool_with_time(
-            Id::new(("chk_anim", task.id)),
-            task.completed,
-            0.16,
-        );
-
-        if anim_t > 0.01 {
-            let base = if allow_toggle {
-                pal.win_blue
-            } else {
-                pal.text_muted
-            };
-            let alpha = ((if allow_toggle { 255.0 } else { 145.0 }) * anim_t) as u8;
-            let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
-            ui.painter().circle_filled(center, radius * (0.7 + 0.3 * anim_t), fill);
-            if anim_t > 0.45 {
-                draw_icon(
-                    ui.painter(),
-                    center,
-                    11.0 * anim_t,
-                    Icon::Check,
-                    Color32::WHITE,
-                );
-            }
-        }
-        if anim_t < 0.99 {
-            let stroke_col = if resp.hovered() && allow_toggle {
-                pal.cyan
-            } else {
-                pal.text_muted
-            };
-            ui.painter()
-                .circle_stroke(center, radius, Stroke::new(1.6, stroke_col));
-        }
-
-        if allow_toggle {
-            let tip = if task.completed {
-                "Mark as undone"
-            } else {
-                "Mark as completed"
-            };
-            if resp.on_hover_text(tip).clicked() {
-                actions.push(TaskAction::Toggle(task.id));
-            }
-        } else {
-            resp.on_hover_text(
-                "Read-only in Completed section. Enable 'Show completed in main list' in Settings to revert.",
-            );
-        }
-    }
-
-    fn render_tag_pill(&self, ui: &mut Ui, tag: &str, pal: &Palette) {
-        Frame::none()
-            .fill(pal.tag_bg)
-            .stroke(Stroke::new(
-                1.0,
-                Color32::from_rgba_unmultiplied(
-                    pal.win_blue.r(),
-                    pal.win_blue.g(),
-                    pal.win_blue.b(),
-                    70,
-                ),
-            ))
-            .rounding(Rounding::same(5.0))
-            .inner_margin(Margin::symmetric(6.0, 2.0))
-            .show(ui, |ui| {
-                ui.label(egui::RichText::new(tag).size(11.0).color(pal.tag_text));
-            });
-    }
-
     fn render_task_collection(
         &mut self,
         ui: &mut Ui,
         tasks: &[Task],
         pal: &Palette,
-        allow_status_toggle: bool,
-        allow_drag_reorder: bool,
+        allow_toggle: bool,
+        allow_drag: bool,
         actions: &mut Vec<TaskAction>,
     ) {
-        match self.data.layout {
+        match self.store.layout {
             LayoutMode::List => {
                 for task in tasks {
-                    self.render_task_card(
-                        ui,
-                        task,
-                        pal,
-                        allow_status_toggle,
-                        allow_drag_reorder,
-                        None,
-                        actions,
-                    );
+                    self.render_task_card(ui, task, pal, allow_toggle, allow_drag, None, actions);
                     ui.add_space(6.0);
                 }
             }
             LayoutMode::Grid => {
                 let avail_w = ui.available_width().max(260.0);
                 let gap = 10.0;
-                let cols = ((avail_w + gap) / 195.0).floor().max(2.0) as usize;
+                let cols = ((avail_w + gap) / 210.0).floor().max(2.0) as usize;
                 let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32) - 16.0;
-                let tile_h = if self.data.density == DensityMode::Detailed {
-                    138.0
+                let tile_h = if self.store.density == DensityMode::Detailed {
+                    142.0
                 } else {
-                    80.0
+                    82.0
                 };
-                let tile_sz = Vec2::new(tile_w.max(105.0), tile_h);
+                let tile_sz = Vec2::new(tile_w.max(115.0), tile_h);
 
                 for row in tasks.chunks(cols) {
                     ui.horizontal(|ui| {
@@ -1735,8 +1271,8 @@ impl ChecklistApp {
                                 ui,
                                 task,
                                 pal,
-                                allow_status_toggle,
-                                allow_drag_reorder,
+                                allow_toggle,
+                                allow_drag,
                                 Some(tile_sz),
                                 actions,
                             );
@@ -1759,346 +1295,322 @@ impl ChecklistApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(385.0)
+            .default_width(420.0)
             .max_height(ctx.screen_rect().height() - 56.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.label(egui::RichText::new("Appearance & Layout").strong().size(14.0));
+                    // ---- Themes & Custom Palette ----
+                    ui.label(egui::RichText::new("Themes & Layout").strong().size(14.0));
+                    ui.horizontal_wrapped(|ui| {
+                        for (preset, name) in [
+                            (ThemePreset::ObsidianCharcoal, "Obsidian"),
+                            (ThemePreset::FluentSlate, "Fluent Slate"),
+                            (ThemePreset::NordMist, "Nord Mist"),
+                            (ThemePreset::Custom, "Custom"),
+                        ] {
+                            if ui
+                                .selectable_label(self.store.theme_preset == preset, name)
+                                .clicked()
+                            {
+                                self.store.theme_preset = preset;
+                                changed = true;
+                            }
+                        }
+                    });
+                    if self.store.theme_preset == ThemePreset::Custom {
+                        ui.horizontal(|ui| {
+                            ui.label("BG:");
+                            if ui.color_edit_button_srgb(&mut self.store.custom_theme.bg).changed() {
+                                changed = true;
+                            }
+                            ui.label("Card:");
+                            if ui
+                                .color_edit_button_srgb(&mut self.store.custom_theme.surface)
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.label("Accent:");
+                            if ui
+                                .color_edit_button_srgb(&mut self.store.custom_theme.accent)
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    }
+
+                    // ---- Date Format ----
                     ui.add_space(6.0);
-
                     ui.horizontal(|ui| {
-                        ui.label("Theme:");
-                        if ui
-                            .selectable_label(self.data.theme == ThemeMode::Dark, "Dark (Charcoal)")
-                            .clicked()
-                        {
-                            self.data.theme = ThemeMode::Dark;
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_label(self.data.theme == ThemeMode::Light, "Light (Off-White)")
-                            .clicked()
-                        {
-                            self.data.theme = ThemeMode::Light;
-                            changed = true;
-                        }
+                        ui.label("Date Format:");
+                        egui::ComboBox::from_id_salt("date_fmt_combo")
+                            .selected_text(self.store.date_format.label())
+                            .show_ui(ui, |ui| {
+                                for preset in [
+                                    DateFormatPreset::DayMonYear,
+                                    DateFormatPreset::YearMonDay,
+                                    DateFormatPreset::MonDayYear,
+                                    DateFormatPreset::DayMonthYr,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.store.date_format,
+                                            preset,
+                                            preset.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
                     });
 
-                    ui.horizontal(|ui| {
-                        ui.label("Layout:");
-                        if ui
-                            .selectable_label(self.data.layout == LayoutMode::List, "Stacked List")
-                            .clicked()
-                        {
-                            self.data.layout = LayoutMode::List;
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_label(self.data.layout == LayoutMode::Grid, "Large Tiles")
-                            .clicked()
-                        {
-                            self.data.layout = LayoutMode::Grid;
-                            changed = true;
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Density:");
-                        if ui
-                            .selectable_label(self.data.density == DensityMode::Compact, "Compact")
-                            .clicked()
-                        {
-                            self.data.density = DensityMode::Compact;
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_label(self.data.density == DensityMode::Detailed, "Detailed")
-                            .clicked()
-                        {
-                            self.data.density = DensityMode::Detailed;
-                            changed = true;
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    ui.label(egui::RichText::new("Completed Tasks").strong().size(14.0));
-                    ui.add_space(4.0);
                     if ui
                         .checkbox(
-                            &mut self.data.show_completed_in_main,
+                            &mut self.store.show_completed_in_main,
                             "Show completed tasks in main list",
                         )
                         .changed()
                     {
                         changed = true;
                     }
-                    ui.label(
-                        egui::RichText::new(
-                            "When enabled, completed tasks appear ticked in the main list and can be reverted there. In the Completed section, status is read-only.",
-                        )
-                        .size(11.5)
-                        .color(pal.text_muted),
-                    );
 
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
-                    ui.label(egui::RichText::new("Tags / Categories").strong().size(14.0));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.new_custom_tag)
-                                .hint_text("New tag name...")
-                                .desired_width(180.0),
-                        );
-                        if ui.button("Add Tag").clicked() {
-                            let t = self.new_custom_tag.trim().to_string();
-                            if !t.is_empty() && !self.data.tags.contains(&t) {
-                                self.data.tags.push(t);
-                                self.new_custom_tag.clear();
-                                changed = true;
-                            }
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    let mut tag_to_remove: Option<String> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for tag in &self.data.tags {
-                            Frame::none()
-                                .fill(pal.tag_bg)
-                                .rounding(Rounding::same(5.0))
-                                .inner_margin(Margin::symmetric(6.0, 2.0))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        ui.label(
-                                            egui::RichText::new(tag)
-                                                .size(11.5)
-                                                .color(pal.tag_text),
-                                        );
-                                        if self.data.tags.len() > 1
-                                            && ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new("x")
-                                                            .size(10.0)
-                                                            .color(pal.text_muted),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                        {
-                                            tag_to_remove = Some(tag.clone());
-                                        }
-                                    });
-                                });
-                        }
-                    });
-                    if let Some(rm) = tag_to_remove {
-                        self.data.tags.retain(|t| t != &rm);
-                        if self.selected_tag_filter == rm {
-                            self.selected_tag_filter = "All".into();
-                        }
-                        if self.new_tag == rm {
-                            self.new_tag = self.data.tags.first().cloned().unwrap_or_default();
-                        }
-                        changed = true;
-                    }
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
+                    // ---- Notifications ----
                     ui.label(
-                        egui::RichText::new("Export & MCP Server")
+                        egui::RichText::new(format!("{} Notifications", ph::BELL))
                             .strong()
                             .size(14.0),
                     );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Export Tasks (JSON)...").clicked() {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_file_name("TODO_tasks.json")
-                                .add_filter("JSON", &["json"])
-                                .save_file()
-                            {
-                                match build_export_json(&self.data.tasks) {
-                                    Ok(json_str) => match std::fs::write(&path, json_str) {
-                                        Ok(_) => {
-                                            self.export_status = Some(format!(
-                                                "Exported {} tasks.",
-                                                self.data.tasks.len()
-                                            ));
-                                        }
-                                        Err(e) => {
-                                            self.export_status =
-                                                Some(format!("Export failed: {}", e));
-                                        }
-                                    },
-                                    Err(e) => {
-                                        self.export_status =
-                                            Some(format!("Serialization error: {}", e));
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    if let Some(status) = &self.export_status {
-                        ui.label(egui::RichText::new(status).size(11.5).color(pal.cyan));
-                    }
-                    ui.label(
-                        egui::RichText::new(
-                            "MCP stdio endpoint: run TODO.exe --mcp in any MCP client.",
-                        )
-                        .size(11.5)
-                        .color(pal.text_muted),
-                    );
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    ui.label(egui::RichText::new("App Updates").strong().size(14.0));
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("Manifest / GitHub Release Endpoint:")
-                            .size(11.5)
-                            .color(pal.text_muted),
-                    );
                     if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.data.update_manifest_url)
-                                .desired_width(f32::INFINITY),
-                        )
+                        .checkbox(&mut self.store.notifications_enabled, "Enable deadline alerts")
                         .changed()
                     {
                         changed = true;
                     }
-                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
+                        ui.label("Notify before deadline (minutes):");
+                        if ui
+                            .add(egui::DragValue::new(&mut self.store.notify_before_minutes).range(1..=1440))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // ---- Custom Color Bands ----
+                    ui.label(egui::RichText::new("Status & Custom Color Bands").strong().size(14.0));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_band_name)
+                                .hint_text("e.g. VERY VERY URGENT")
+                                .desired_width(155.0),
+                        );
+                        ui.color_edit_button_srgb(&mut self.new_band_rgb);
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.new_band_hex)
+                                    .desired_width(68.0),
+                            )
+                            .changed()
+                        {
+                            let h = self.new_band_hex.trim().trim_start_matches('#');
+                            if h.len() == 6 {
+                                if let (Ok(r), Ok(g), Ok(b)) = (
+                                    u8::from_str_radix(&h[0..2], 16),
+                                    u8::from_str_radix(&h[2..4], 16),
+                                    u8::from_str_radix(&h[4..6], 16),
+                                ) {
+                                    self.new_band_rgb = [r, g, b];
+                                }
+                            }
+                        }
+                        if ui.button("Add").clicked() && !self.new_band_name.trim().is_empty() {
+                            self.store.color_bands.push(ColorBand {
+                                id: format!("custom_{}", Local::now().timestamp_millis()),
+                                name: self.new_band_name.trim().to_string(),
+                                rgb: self.new_band_rgb,
+                                is_builtin: false,
+                            });
+                            self.new_band_name.clear();
+                            changed = true;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // ---- Export JSON & Protected Updates ----
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(format!("{} Export Tasks (JSON)", ph::DOWNLOAD_SIMPLE))
+                            .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("TODO_export.json")
+                                .add_filter("JSON", &["json"])
+                                .save_file()
+                            {
+                                let prof = self.store.active_profile();
+                                if let Ok(js) = build_export_json(
+                                    &prof.tasks,
+                                    &self.store.color_bands,
+                                    self.store.date_format,
+                                ) {
+                                    self.export_status = match std::fs::write(&path, js) {
+                                        Ok(_) => Some(format!("Exported {} tasks.", prof.tasks.len())),
+                                        Err(e) => Some(format!("Export failed: {}", e)),
+                                    };
+                                }
+                            }
+                        }
                         let busy = self.update_rx.is_some() || self.updating_in_progress;
                         if ui
                             .add_enabled(!busy, egui::Button::new("Check for Updates"))
                             .clicked()
                         {
-                            self.update_status = "Checking for updates...".into();
+                            self.update_status = "Checking GitHub releases...".into();
                             self.available_update = None;
-                            self.update_rx =
-                                Some(spawn_check_update(self.data.update_manifest_url.clone()));
-                        }
-
-                        if let Some(info) = &self.available_update.clone() {
-                            let upd_btn = egui::Button::new(
-                                egui::RichText::new(format!("Update to v{}", info.version))
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(pal.win_blue);
-                            if ui.add_enabled(!busy, upd_btn).clicked() {
-                                self.updating_in_progress = true;
-                                self.update_status =
-                                    format!("Downloading v{} (data preserved)...", info.version);
-                                self.update_rx =
-                                    Some(spawn_download_and_stage(info.download_url.clone()));
-                            }
+                            self.update_rx = Some(spawn_check_update(self.store.update_endpoint()));
                         }
                     });
+                    if let Some(st) = &self.export_status {
+                        ui.label(egui::RichText::new(st).size(11.5).color(pal.highlight));
+                    }
+                    if let Some(info) = self.available_update.clone() {
+                        if ui
+                            .button(format!("Install Update v{} & Relaunch", info.version))
+                            .clicked()
+                        {
+                            self.updating_in_progress = true;
+                            self.update_status = format!("Downloading v{}...", info.version);
+                            self.update_rx = Some(spawn_download_and_stage(info.download_url));
+                        }
+                    }
                     ui.label(
                         egui::RichText::new(&self.update_status)
                             .size(11.5)
                             .color(pal.text_muted),
                     );
 
+                    // Locked developer-only update URL override (never exposed to normal users)
+                    ui.collapsing("Advanced (Developer Only)", |ui| {
+                        ui.checkbox(
+                            &mut self.dev_override_unlocked,
+                            "Unlock custom update endpoint",
+                        );
+                        if self.dev_override_unlocked {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.dev_override_input)
+                                    .hint_text("Leave blank for official mibrahimzia/todo-desktop releases")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if ui.button("Save Override").clicked() {
+                                self.store.dev_update_override =
+                                    if self.dev_override_input.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(self.dev_override_input.trim().to_string())
+                                    };
+                                changed = true;
+                            }
+                        }
+                    });
+
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
+                    // ---- Background, Aspect-Ratio Focal Preview & Custom Colored Dim Overlay ----
                     ui.label(
-                        egui::RichText::new("Background & Aspect-Ratio Alignment")
+                        egui::RichText::new("Background & Dim Overlay")
                             .strong()
                             .size(14.0),
                     );
-                    ui.add_space(4.0);
-
                     ui.horizontal(|ui| {
                         if ui.button("Choose Image...").clicked() {
                             if let Some(path) = rfd::FileDialog::new()
                                 .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
                                 .pick_file()
                             {
-                                let path_str = path.to_string_lossy().to_string();
-                                self.load_background(ctx, &path_str);
-                                if self.bg_error.is_none() {
-                                    self.data.bg_path = Some(path_str);
-                                    self.data.bg_align_x = 0.5;
-                                    self.data.bg_align_y = 0.5;
-                                    changed = true;
-                                }
+                                let prof = self.store.active_profile_mut();
+                                prof.bg_path = Some(path.to_string_lossy().to_string());
+                                prof.bg_align_x = 0.5;
+                                prof.bg_align_y = 0.5;
+                                changed = true;
                             }
                         }
-                        if self.data.bg_path.is_some() && ui.button("Clear Background").clicked() {
-                            self.data.bg_path = None;
-                            self.bg_texture = None;
-                            self.bg_img_size = None;
-                            self.bg_error = None;
+                        if self.store.active_profile().bg_path.is_some()
+                            && ui.button("Clear").clicked()
+                        {
+                            self.store.active_profile_mut().bg_path = None;
+                            changed = true;
+                        }
+                        ui.label("Dim Color:");
+                        if ui
+                            .color_edit_button_srgb(&mut self.store.active_profile_mut().bg_dim_color)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Dim Opacity:");
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.store.active_profile_mut().bg_dim,
+                                    0.0..=0.85,
+                                )
+                                .show_value(false),
+                            )
+                            .changed()
+                        {
                             changed = true;
                         }
                     });
 
-                    if let Some(err) = &self.bg_error {
-                        ui.label(egui::RichText::new(err).color(Color32::from_rgb(220, 80, 80)));
-                    }
-
                     if let (Some(tex), Some([w, h])) = (&self.bg_texture, self.bg_img_size) {
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Image: {}x{}  |  Click or drag preview to set focal subject",
-                                w, h
-                            ))
-                            .size(11.5)
-                            .color(pal.text_muted),
-                        );
-                        ui.add_space(4.0);
-
                         let img_aspect = w as f32 / (h.max(1) as f32);
-                        let max_w = ui.available_width().min(335.0);
-                        let max_h = 195.0;
-                        let (prev_w, prev_h) = if max_w / max_h > img_aspect {
+                        let max_w = ui.available_width().min(340.0);
+                        let max_h = 180.0;
+                        let (pw, ph) = if max_w / max_h > img_aspect {
                             (max_h * img_aspect, max_h)
                         } else {
                             (max_w, max_w / img_aspect)
                         };
-
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(prev_w, prev_h), Sense::click_and_drag());
-
+                            ui.allocate_exact_size(Vec2::new(pw, ph), Sense::click_and_drag());
                         if resp.clicked() || resp.dragged() {
                             if let Some(pos) = resp.interact_pointer_pos() {
-                                self.data.bg_align_x =
+                                let prof = self.store.active_profile_mut();
+                                prof.bg_align_x =
                                     ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                                self.data.bg_align_y =
+                                prof.bg_align_y =
                                     ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
                                 changed = true;
                             }
                         }
-
+                        let prof = self.store.active_profile();
                         let p = ui.painter();
                         p.image(
                             tex.id(),
                             rect,
-                            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                             Color32::WHITE,
                         );
-                        p.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0, pal.border));
-
-                        let uv_to_preview = |uv: Rect| -> Rect {
+                        let to_prev = |uv: Rect| -> Rect {
                             Rect::from_min_max(
                                 Pos2::new(
                                     rect.left() + uv.min.x * rect.width(),
@@ -2110,89 +1622,27 @@ impl ChecklistApp {
                                 ),
                             )
                         };
-
-                        let uv_land = compute_cover_uv(
-                            img_aspect,
-                            16.0 / 9.0,
-                            self.data.bg_align_x,
-                            self.data.bg_align_y,
-                        );
                         p.rect_stroke(
-                            uv_to_preview(uv_land),
+                            to_prev(compute_cover_uv(
+                                img_aspect,
+                                9.0 / 16.0,
+                                prof.bg_align_x,
+                                prof.bg_align_y,
+                            )),
                             Rounding::ZERO,
-                            Stroke::new(1.5, Color32::from_rgb(230, 232, 236)),
+                            Stroke::new(2.0, pal.accent),
                         );
-
-                        let uv_port = compute_cover_uv(
-                            img_aspect,
-                            9.0 / 16.0,
-                            self.data.bg_align_x,
-                            self.data.bg_align_y,
-                        );
-                        p.rect_stroke(
-                            uv_to_preview(uv_port),
-                            Rounding::ZERO,
-                            Stroke::new(2.0, pal.win_blue),
-                        );
-
                         let screen = ctx.screen_rect();
-                        let win_aspect = screen.width() / screen.height().max(1.0);
-                        let uv_win = compute_cover_uv(
-                            img_aspect,
-                            win_aspect,
-                            self.data.bg_align_x,
-                            self.data.bg_align_y,
-                        );
                         p.rect_stroke(
-                            uv_to_preview(uv_win),
+                            to_prev(compute_cover_uv(
+                                img_aspect,
+                                screen.width() / screen.height().max(1.0),
+                                prof.bg_align_x,
+                                prof.bg_align_y,
+                            )),
                             Rounding::ZERO,
-                            Stroke::new(2.0, pal.cyan),
+                            Stroke::new(2.0, pal.highlight),
                         );
-
-                        let fp = Pos2::new(
-                            rect.left() + self.data.bg_align_x * rect.width(),
-                            rect.top() + self.data.bg_align_y * rect.height(),
-                        );
-                        p.circle_stroke(fp, 6.0, Stroke::new(1.8, Color32::WHITE));
-                        p.circle_filled(fp, 2.5, pal.cyan);
-
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new("Cyan: Window")
-                                    .size(11.0)
-                                    .color(pal.cyan),
-                            );
-                            ui.label(
-                                egui::RichText::new("Blue: Portrait (9:16)")
-                                    .size(11.0)
-                                    .color(pal.win_blue),
-                            );
-                            ui.label(
-                                egui::RichText::new("White: Landscape (16:9)")
-                                    .size(11.0)
-                                    .color(pal.text_muted),
-                            );
-                        });
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Dim overlay:");
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut self.data.bg_dim, 0.0..=0.8)
-                                        .show_value(false),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                            if ui.button("Center").clicked() {
-                                self.data.bg_align_x = 0.5;
-                                self.data.bg_align_y = 0.5;
-                                changed = true;
-                            }
-                        });
                     }
                 });
             });
@@ -2200,6 +1650,7 @@ impl ChecklistApp {
         self.show_settings = open;
         if changed {
             self.persist();
+            self.sync_background_texture(ctx);
         }
     }
 
@@ -2221,8 +1672,8 @@ impl ChecklistApp {
                 UpdateMsg::Error(err) => {
                     self.update_status = err;
                 }
-                UpdateMsg::ReadyToInstall(staged_path) => {
-                    if let Err(e) = apply_staged_update_and_relaunch(&staged_path) {
+                UpdateMsg::ReadyToInstall(staged) => {
+                    if let Err(e) = apply_staged_update_and_relaunch(&staged) {
                         self.update_status = format!("Failed to relaunch update: {}", e);
                     }
                 }
@@ -2231,152 +1682,215 @@ impl ChecklistApp {
     }
 }
 
-impl eframe::App for ChecklistApp {
+impl eframe::App for TodoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_from_disk_if_external_change();
+        self.sync_background_texture(ctx);
         self.poll_update_channel();
 
-        let pal = Palette::from_theme(self.data.theme, self.bg_texture.is_some());
-        self.apply_egui_visuals(ctx, &pal);
+        if self.last_notif_check.elapsed() >= Duration::from_secs(20) {
+            self.last_notif_check = Instant::now();
+            if check_and_fire_notifications(&mut self.store) {
+                self.persist();
+            }
+        }
+
+        let pal = Palette::build(
+            self.store.theme_preset,
+            self.store.theme_mode,
+            &self.store.custom_theme,
+            self.bg_texture.is_some(),
+        );
+        self.apply_visuals(ctx, &pal);
         self.draw_background(ctx, &pal);
 
         let mut actions: Vec<TaskAction> = Vec::new();
-        let mut settings_dirty = false;
+        let mut dirty = false;
         self.drag_over_task_id = None;
 
+        // ---- Left Collapsible Sidebar (Microsoft To Do inspired) ----
+        let show_sidebar = self.sidebar_open && ctx.screen_rect().width() >= 540.0;
+        if show_sidebar {
+            egui::SidePanel::left("left_sidebar")
+                .resizable(false)
+                .default_width(220.0)
+                .frame(
+                    Frame::none()
+                        .fill(pal.sidebar_bg)
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .inner_margin(Margin::symmetric(10.0, 12.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let (lrect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        draw_brand_logo(ui.painter(), lrect, pal.text, pal.highlight);
+                        ui.label(egui::RichText::new("TODO").strong().size(17.0));
+                    });
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .hint_text("Search tasks...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(10.0);
+
+                    for (sv, label, glyph) in [
+                        (SmartView::All, "All Tasks", ph::LIST),
+                        (SmartView::Deadlines, "Planned", ph::CALENDAR),
+                        (SmartView::Urgent, "Urgent", ph::BELL),
+                    ] {
+                        let sel = self.smart_view == sv && self.selected_tag_filter == "All";
+                        if ui
+                            .selectable_label(sel, format!("{}  {}", glyph, label))
+                            .clicked()
+                        {
+                            self.smart_view = sv;
+                            self.selected_tag_filter = "All".into();
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("PROFILES")
+                            .size(11.0)
+                            .color(pal.text_muted),
+                    );
+                    let profs: Vec<(String, String)> = self
+                        .store
+                        .profiles
+                        .iter()
+                        .map(|p| (p.id.clone(), p.name.clone()))
+                        .collect();
+                    for (pid, pname) in profs {
+                        let sel = pid == self.store.active_profile_id;
+                        if ui.selectable_label(sel, &pname).clicked() {
+                            self.store.active_profile_id = pid;
+                            self.selected_tag_filter = "All".into();
+                            dirty = true;
+                        }
+                    }
+
+                    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                        if ui
+                            .button(format!("{} New Window / Profile", ph::PLUS))
+                            .clicked()
+                        {
+                            self.show_profile_modal = true;
+                        }
+                    });
+                });
+        }
+
+        // ---- Top Header ----
         egui::TopBottomPanel::top("top_header")
             .frame(
                 Frame::none()
                     .fill(pal.surface)
                     .stroke(Stroke::new(1.0, pal.border))
-                    .inner_margin(Margin::symmetric(14.0, 10.0)),
+                    .inner_margin(Margin::symmetric(12.0, 9.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                    draw_brand_logo(ui.painter(), logo_rect, pal.text, pal.cyan);
-
-                    let pending_count = self.data.tasks.iter().filter(|t| !t.completed).count();
-                    ui.label(
-                        egui::RichText::new("TODO")
-                            .font(FontId::proportional(19.0))
-                            .strong()
-                            .color(pal.text),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("({})", pending_count))
-                            .size(12.5)
-                            .color(pal.text_muted),
-                    );
+                    if Self::ph_button(ui, ph::SIDEBAR, "Toggle Sidebar", self.sidebar_open, &pal)
+                        .clicked()
+                    {
+                        self.sidebar_open = !self.sidebar_open;
+                    }
+                    let prof_name = self.store.active_profile().name.clone();
+                    ui.label(egui::RichText::new(prof_name).strong().size(18.0));
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if icon_button(ui, Icon::Settings, "Settings", self.show_settings, &pal)
+                        if Self::ph_button(ui, ph::GEAR, "Settings", self.show_settings, &pal)
                             .clicked()
                         {
                             self.show_settings = !self.show_settings;
                         }
-                        let (theme_icon, theme_tip) = match self.data.theme {
-                            ThemeMode::Dark => (Icon::Sun, "Switch to Light mode"),
-                            ThemeMode::Light => (Icon::Moon, "Switch to Dark mode"),
+                        let (t_glyph, t_tip) = match self.store.theme_mode {
+                            ThemeMode::Dark => (ph::SUN, "Light mode"),
+                            ThemeMode::Light => (ph::MOON, "Dark mode"),
                         };
-                        if icon_button(ui, theme_icon, theme_tip, false, &pal).clicked() {
-                            self.data.theme = match self.data.theme {
+                        if Self::ph_button(ui, t_glyph, t_tip, false, &pal).clicked() {
+                            self.store.theme_mode = match self.store.theme_mode {
                                 ThemeMode::Dark => ThemeMode::Light,
                                 ThemeMode::Light => ThemeMode::Dark,
                             };
-                            settings_dirty = true;
+                            dirty = true;
                         }
-                        let (dens_icon, dens_tip) = match self.data.density {
-                            DensityMode::Compact => (Icon::Detailed, "Switch to Detailed mode"),
-                            DensityMode::Detailed => (Icon::Compact, "Switch to Compact mode"),
-                        };
-                        if icon_button(
+                        if Self::ph_button(
                             ui,
-                            dens_icon,
-                            dens_tip,
-                            self.data.density == DensityMode::Detailed,
+                            ph::ROWS,
+                            "Toggle Compact / Detailed",
+                            self.store.density == DensityMode::Detailed,
                             &pal,
                         )
                         .clicked()
                         {
-                            self.data.density = match self.data.density {
+                            self.store.density = match self.store.density {
                                 DensityMode::Compact => DensityMode::Detailed,
                                 DensityMode::Detailed => DensityMode::Compact,
                             };
-                            settings_dirty = true;
+                            dirty = true;
                         }
-                        let (lay_icon, lay_tip) = match self.data.layout {
-                            LayoutMode::List => (Icon::Grid, "Switch to Large Tiles layout"),
-                            LayoutMode::Grid => (Icon::List, "Switch to Stacked List layout"),
+                        let lay_glyph = match self.store.layout {
+                            LayoutMode::List => ph::SQUARES_FOUR,
+                            LayoutMode::Grid => ph::LIST,
                         };
-                        if icon_button(
+                        if Self::ph_button(
                             ui,
-                            lay_icon,
-                            lay_tip,
-                            self.data.layout == LayoutMode::Grid,
+                            lay_glyph,
+                            "Switch List / Large Tiles",
+                            self.store.layout == LayoutMode::Grid,
                             &pal,
                         )
                         .clicked()
                         {
-                            self.data.layout = match self.data.layout {
+                            self.store.layout = match self.store.layout {
                                 LayoutMode::List => LayoutMode::Grid,
                                 LayoutMode::Grid => LayoutMode::List,
                             };
-                            settings_dirty = true;
+                            dirty = true;
                         }
 
-                        ui.add_space(4.0);
-                        let new_btn = ui.add(
-                            egui::Button::new(
-                                egui::RichText::new("+ New")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(Color32::WHITE),
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("{} New", ph::PLUS))
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(pal.accent)
+                                .rounding(Rounding::same(6.0)),
                             )
-                            .fill(pal.win_blue)
-                            .stroke(Stroke::new(1.0, pal.win_blue))
-                            .rounding(Rounding::same(7.0)),
-                        );
-                        if new_btn.on_hover_text("Create a new task").clicked() {
-                            self.show_add_modal = true;
+                            .clicked()
+                        {
+                            self.open_new_task_modal();
                         }
                     });
                 });
 
                 ui.add_space(6.0);
+                // Tag Filter Strip
                 egui::ScrollArea::horizontal()
-                    .id_salt("tag_filter_strip")
+                    .id_salt("tag_strip")
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let mut all_tags = vec!["All".to_string()];
-                            all_tags.extend(self.data.tags.iter().cloned());
-                            for tag in all_tags {
-                                let selected = self.selected_tag_filter == tag;
-                                let btn_fill = if selected {
-                                    pal.win_blue
-                                } else {
-                                    pal.input_bg
-                                };
-                                let txt_col = if selected {
-                                    Color32::WHITE
-                                } else {
-                                    pal.text_muted
-                                };
-                                let resp = ui.add(
-                                    egui::Button::new(
-                                        egui::RichText::new(&tag).size(12.0).color(txt_col),
+                            let mut tags = vec!["All".to_string()];
+                            tags.extend(self.store.active_profile().tags.iter().cloned());
+                            for tag in tags {
+                                let sel = self.selected_tag_filter == tag;
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new(&tag).size(12.0).color(
+                                            if sel { Color32::WHITE } else { pal.text_muted },
+                                        ))
+                                        .fill(if sel { pal.accent } else { pal.input_bg })
+                                        .rounding(Rounding::same(6.0)),
                                     )
-                                    .fill(btn_fill)
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        if selected { pal.win_blue } else { pal.border },
-                                    ))
-                                    .rounding(Rounding::same(6.0)),
-                                );
-                                if resp.clicked() {
+                                    .clicked()
+                                {
                                     self.selected_tag_filter = tag;
                                 }
                             }
@@ -2384,116 +1898,120 @@ impl eframe::App for ChecklistApp {
                     });
             });
 
+        // ---- Center Canvas ----
         egui::CentralPanel::default()
             .frame(Frame::none().inner_margin(Margin::symmetric(14.0, 12.0)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    let main_tasks: Vec<Task> = self
-                        .data
-                        .tasks
+                    let q = self.search_query.trim().to_lowercase();
+                    let all_tasks = self.store.active_profile().tasks.clone();
+                    let matches = |t: &&Task| -> bool {
+                        let tag_ok = self.selected_tag_filter == "All"
+                            || t.tag == self.selected_tag_filter;
+                        let view_ok = match self.smart_view {
+                            SmartView::All => true,
+                            SmartView::Deadlines => t.deadline.is_some(),
+                            SmartView::Urgent => {
+                                t.custom_band_id.as_deref() == Some("urgent") || t.is_overdue()
+                            }
+                        };
+                        let search_ok = q.is_empty()
+                            || t.title.to_lowercase().contains(&q)
+                            || t.description.to_lowercase().contains(&q);
+                        tag_ok && view_ok && search_ok
+                    };
+
+                    let main_tasks: Vec<Task> = all_tasks
                         .iter()
-                        .filter(|t| {
-                            self.selected_tag_filter == "All" || t.tag == self.selected_tag_filter
-                        })
-                        .filter(|t| self.data.show_completed_in_main || !t.completed)
+                        .filter(matches)
+                        .filter(|t| self.store.show_completed_in_main || !t.completed)
                         .cloned()
                         .collect();
 
-                    let completed_tasks: Vec<Task> = self
-                        .data
-                        .tasks
+                    let completed_tasks: Vec<Task> = all_tasks
                         .iter()
-                        .filter(|t| {
-                            self.selected_tag_filter == "All" || t.tag == self.selected_tag_filter
-                        })
+                        .filter(matches)
                         .filter(|t| t.completed)
                         .cloned()
                         .collect();
 
                     if main_tasks.is_empty() {
-                        ui.add_space(28.0);
+                        ui.add_space(24.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                egui::RichText::new("No tasks in this view. Click '+ New' to add one.")
-                                    .size(13.5)
+                                egui::RichText::new("No tasks here. Click '+ New' to add one.")
                                     .color(pal.text_muted),
                             );
                         });
                     } else {
-                        self.render_task_collection(
-                            ui,
-                            &main_tasks,
-                            &pal,
-                            true,
-                            true,
-                            &mut actions,
-                        );
+                        self.render_task_collection(ui, &main_tasks, &pal, true, true, &mut actions);
                     }
 
+                    // Collapsible Completed Section with Lock / Unlock Toggle
                     if !completed_tasks.is_empty() {
                         ui.add_space(12.0);
-                        let header_resp = Frame::none()
+                        Frame::none()
                             .fill(pal.surface)
                             .stroke(Stroke::new(1.0, pal.border))
                             .rounding(Rounding::same(8.0))
                             .inner_margin(Margin::symmetric(10.0, 6.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let (ic_rect, _) =
-                                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                                    draw_icon(
-                                        ui.painter(),
-                                        ic_rect.center(),
-                                        12.0,
-                                        if self.data.completed_section_open {
-                                            Icon::ChevronDown
-                                        } else {
-                                            Icon::ChevronRight
-                                        },
-                                        pal.text_muted,
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Completed  {}",
+                                    let caret = if self.store.completed_section_open {
+                                        ph::CARET_DOWN
+                                    } else {
+                                        ph::CARET_RIGHT
+                                    };
+                                    if ui
+                                        .button(format!(
+                                            "{}  Completed  {}",
+                                            caret,
                                             completed_tasks.len()
                                         ))
-                                        .size(13.0)
-                                        .strong()
-                                        .color(pal.text),
-                                    );
-                                    ui.add_space(4.0);
-                                    let (lk_rect, _) =
-                                        ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                                    draw_icon(
-                                        ui.painter(),
-                                        lk_rect.center(),
-                                        11.0,
-                                        Icon::Lock,
-                                        pal.text_muted,
-                                    );
+                                        .clicked()
+                                    {
+                                        self.store.completed_section_open =
+                                            !self.store.completed_section_open;
+                                        dirty = true;
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let (lk_glyph, lk_tip) =
+                                            if self.store.completed_section_locked {
+                                                (
+                                                    ph::LOCK,
+                                                    "Locked: click to unlock and allow reverting tasks",
+                                                )
+                                            } else {
+                                                (
+                                                    ph::LOCK_OPEN,
+                                                    "Unlocked: clicking checkmarks reverts tasks to TO BE DONE",
+                                                )
+                                            };
+                                        if Self::ph_button(
+                                            ui,
+                                            lk_glyph,
+                                            lk_tip,
+                                            !self.store.completed_section_locked,
+                                            &pal,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.store.completed_section_locked =
+                                                !self.store.completed_section_locked;
+                                            dirty = true;
+                                        }
+                                    });
                                 });
-                            })
-                            .response
-                            .interact(Sense::click());
+                            });
 
-                        if header_resp.clicked() {
-                            self.data.completed_section_open = !self.data.completed_section_open;
-                            settings_dirty = true;
-                        }
-
-                        let open_t = ctx.animate_bool_with_time(
-                            Id::new("completed_accordion_anim"),
-                            self.data.completed_section_open,
-                            0.18,
-                        );
-
-                        if open_t > 0.05 {
-                            ui.add_space(8.0 * open_t);
+                        if self.store.completed_section_open {
+                            ui.add_space(8.0);
+                            let allow_revert = !self.store.completed_section_locked;
                             self.render_task_collection(
                                 ui,
                                 &completed_tasks,
                                 &pal,
-                                false,
+                                allow_revert,
                                 false,
                                 &mut actions,
                             );
@@ -2502,23 +2020,21 @@ impl eframe::App for ChecklistApp {
                 });
             });
 
-        let mut data_changed = settings_dirty;
+        // Commit Drag & Drop
         if let Some(drag_id) = self.dragging_task_id {
             if ctx.input(|i| i.pointer.any_released()) {
                 if let Some(target_id) = self.drag_over_task_id {
-                    if let Some(from_idx) = self.data.tasks.iter().position(|t| t.id == drag_id) {
-                        let moved = self.data.tasks.remove(from_idx);
-                        if let Some(mut to_idx) =
-                            self.data.tasks.iter().position(|t| t.id == target_id)
-                        {
+                    let tasks = &mut self.store.active_profile_mut().tasks;
+                    if let Some(from) = tasks.iter().position(|t| t.id == drag_id) {
+                        let moved = tasks.remove(from);
+                        if let Some(mut to) = tasks.iter().position(|t| t.id == target_id) {
                             if self.drag_insert_after {
-                                to_idx += 1;
+                                to += 1;
                             }
-                            let bounded = to_idx.min(self.data.tasks.len());
-                            self.data.tasks.insert(bounded, moved);
-                            data_changed = true;
+                            tasks.insert(to.min(tasks.len()), moved);
+                            dirty = true;
                         } else {
-                            self.data.tasks.insert(from_idx.min(self.data.tasks.len()), moved);
+                            tasks.insert(from.min(tasks.len()), moved);
                         }
                     }
                 }
@@ -2527,48 +2043,82 @@ impl eframe::App for ChecklistApp {
             }
         }
 
-        for action in actions {
-            match action {
+        // Apply Task Actions
+        for act in actions {
+            match act {
                 TaskAction::Toggle(id) => {
-                    if let Some(t) = self.data.tasks.iter_mut().find(|t| t.id == id) {
-                        t.completed = !t.completed;
-                        data_changed = true;
+                    if let Some(t) = self
+                        .store
+                        .active_profile_mut()
+                        .tasks
+                        .iter_mut()
+                        .find(|t| t.id == id)
+                    {
+                        let next = !t.completed;
+                        t.set_completed(next);
+                        dirty = true;
+                    }
+                }
+                TaskAction::ToggleSubtask(tid, stid) => {
+                    if let Some(t) = self
+                        .store
+                        .active_profile_mut()
+                        .tasks
+                        .iter_mut()
+                        .find(|t| t.id == tid)
+                    {
+                        if t.toggle_subtask(stid) {
+                            dirty = true;
+                        }
                     }
                 }
                 TaskAction::Delete(id) => {
-                    self.data.tasks.retain(|t| t.id != id);
-                    data_changed = true;
+                    self.store.active_profile_mut().tasks.retain(|t| t.id != id);
+                    dirty = true;
                 }
                 TaskAction::Edit(id) => {
-                    if let Some(t) = self.data.tasks.iter().find(|t| t.id == id) {
-                        self.editing_id = Some(id);
-                        self.edit_title = t.title.clone();
-                        self.edit_desc = t.description.clone();
-                        self.edit_tag = t.tag.clone();
+                    if let Some(t) = self
+                        .store
+                        .active_profile()
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .cloned()
+                    {
+                        self.open_edit_task_modal(&t);
                     }
                 }
             }
         }
-        if data_changed {
+        if dirty {
             self.persist();
         }
 
-        self.render_add_task_modal(ctx, &pal);
-        self.render_edit_modal(ctx, &pal);
+        self.render_task_modal(ctx, &pal);
+        self.render_profile_modal(ctx, &pal);
         self.render_settings_window(ctx, &pal);
     }
 }
 
 fn main() -> eframe::Result<()> {
-    if std::env::args().any(|a| a == "--mcp") {
-        run_mcp_server();
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--mcp") {
+        mcp::run_mcp_server();
         return Ok(());
     }
+    if args.iter().any(|a| a == "--native-messaging") {
+        mcp::run_native_messaging_host();
+        return Ok(());
+    }
+    let forced_profile = args
+        .windows(2)
+        .find(|w| w[0] == "--profile")
+        .map(|w| w[1].clone());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([440.0, 750.0])
-            .with_min_inner_size([320.0, 440.0])
+            .with_inner_size([820.0, 740.0])
+            .with_min_inner_size([340.0, 480.0])
             .with_title("TODO")
             .with_icon(generate_window_icon()),
         ..Default::default()
@@ -2576,7 +2126,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "TODO",
         options,
-        Box::new(|cc| Ok(Box::new(ChecklistApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(TodoApp::new(cc, forced_profile)))),
     )
 }
 
@@ -2585,102 +2135,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_cover_uv_no_stretch() {
-        let uv = compute_cover_uv(16.0 / 9.0, 9.0 / 16.0, 0.5, 0.5);
-        assert!(uv.width() < 0.4);
-        assert!((uv.height() - 1.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn test_version_compare() {
-        assert!(is_newer_version("0.3.0", "0.2.0"));
-        assert!(is_newer_version("v1.0.0", "0.9.9"));
-        assert!(!is_newer_version("0.2.0", "0.2.0"));
-        assert!(!is_newer_version("0.1.9", "0.2.0"));
-    }
-
-    #[test]
-    fn test_select_exe_asset() {
-        // An explicit top-level download_url wins (e.g. a hosted latest.json).
-        let explicit = json!({
-            "download_url": "https://example.com/TODO.exe",
-            "assets": [{"browser_download_url": "https://example.com/other.exe"}]
-        });
-        assert_eq!(
-            select_exe_asset(&explicit).as_deref(),
-            Some("https://example.com/TODO.exe")
-        );
-
-        // Otherwise fall back to the first asset ending in .exe, skipping others.
-        let assets = json!({
-            "assets": [
-                {"browser_download_url": "https://example.com/TODO.msi"},
-                {"browser_download_url": "https://example.com/TODO.exe"},
-                {"browser_download_url": "https://example.com/setup.exe"}
-            ]
-        });
-        assert_eq!(
-            select_exe_asset(&assets).as_deref(),
-            Some("https://example.com/TODO.exe")
-        );
-
-        // No usable URL yields None.
-        assert_eq!(select_exe_asset(&json!({"assets": []})), None);
-        assert_eq!(select_exe_asset(&json!({})), None);
-    }
-
-    #[test]
-    fn test_export_json_schema() {
-        let tasks = vec![Task {
+    fn test_subtask_auto_complete_and_revert() {
+        let mut t = Task {
             id: 1,
-            title: "Ship release".into(),
-            description: "Build exe and msi".into(),
+            title: "Parent".into(),
+            description: "".into(),
             tag: "Work".into(),
             completed: false,
-        }];
-        let json_str = build_export_json(&tasks).unwrap();
-        let v: Value = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(v[0]["title"], "Ship release");
-        assert_eq!(v[0]["description"], "Build exe and msi");
-        assert_eq!(v[0]["tag"], "Work");
+            created_at: Local::now().to_rfc3339(),
+            deadline: None,
+            completed_at: None,
+            custom_band_id: None,
+            urls: vec![],
+            attachments: vec![],
+            subtasks: vec![
+                Subtask { id: 1, title: "A".into(), description: "".into(), completed: false },
+                Subtask { id: 2, title: "B".into(), description: "".into(), completed: false },
+            ],
+            notified_before: false,
+            notified_at: false,
+        };
+        t.toggle_subtask(1);
+        assert!(!t.completed);
+        t.toggle_subtask(2);
+        assert!(t.completed);
+        assert!(t.completed_at.is_some());
+        t.toggle_subtask(1);
+        assert!(!t.completed);
+        assert!(t.completed_at.is_none());
     }
 
     #[test]
-    fn test_mcp_jsonrpc_handlers() {
-        let init = mcp_response(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize"
-        }))
-        .expect("initialize should respond");
-        assert_eq!(init["jsonrpc"], "2.0");
-        assert_eq!(init["id"], 1);
-        assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(init["result"]["serverInfo"]["name"], "todo-mcp");
-
-        let list = mcp_response(&json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list"
-        }))
-        .expect("tools/list should respond");
-        let names: Vec<&str> = list["result"]["tools"]
-            .as_array()
-            .expect("tools array")
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        for expected in [
-            "list_tasks",
-            "add_task",
-            "update_task",
-            "toggle_task",
-            "delete_task",
-            "export_tasks_json",
-        ] {
-            assert!(names.contains(&expected), "missing tool: {}", expected);
-        }
-
-        assert!(mcp_response(&json!({ "jsonrpc": "2.0", "method": "initialize" })).is_none());
+    fn test_date_format_default_dd_mmm_yyyy() {
+        let parsed = DateFormatPreset::DayMonYear.parse_user_input("09-Dec-2026 14:30");
+        assert!(parsed.is_some());
     }
 }
+
