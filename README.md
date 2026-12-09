@@ -24,7 +24,7 @@ cargo test
 cargo build --release
 ```
 
-The binary is written to `target\release\TODO.exe`.
+The binary is written to `target\release\TODO.exe`. Release assets are renamed to the versioned form (`TODO-<version>.exe`) when packaged; see **Shipping rules** under [Installer](#installer).
 
 ## MCP server
 
@@ -43,6 +43,15 @@ cargo install cargo-wix
 cargo wix
 ```
 
+### Shipping rules
+
+These apply to every release from now on:
+
+- **Versioned executable name.** A shipped executable must include the version in its filename — for example `TODO-0.3.1.exe`. A bare `TODO.exe` is no longer an acceptable release asset, and `latest.json`'s `download_url` / `msi_url` must follow the same name.
+- **Install location.** The MSI must default to `C:\Program Files\TODO` on the `C:` drive, and the user must still be able to pick a custom directory during setup.
+
+> v0.3.0 predates these rules: it publishes `TODO.exe` and installs per-user under `%LOCALAPPDATA%\TODO`. The next release must comply, which requires updating `ci-release.yml` and `wix\main.wxs`.
+
 ## Releases and CI
 
 `.github/workflows/ci-release.yml` runs on every push and pull request against `main`:
@@ -52,7 +61,7 @@ cargo wix
 3. Runs `cargo test`.
 4. Builds the release binary.
 
-Pushing a `v*` tag additionally builds the MSI, writes `latest.json`, and publishes `TODO.exe`, `TODO.msi`, and `latest.json` to the GitHub Release. The app's default update endpoint points at:
+Pushing a `v*` tag additionally builds the MSI, writes `latest.json`, and publishes the executable, `TODO.msi`, and `latest.json` to the GitHub Release (the executable is currently still named `TODO.exe`; see **Shipping rules** above). The app's default update endpoint points at:
 
 ```
 https://api.github.com/repos/mibrahimzia/todo-desktop/releases/latest
