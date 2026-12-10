@@ -11,7 +11,9 @@ A minimalist Windows desktop checklist app with an Obsidian-inspired UI, custom 
 - Tag filtering, search, theme modes, and custom accent palettes.
 - Aspect-ratio-preserving background images.
 - Clean JSON export through the native save dialog.
-- Built-in MCP server over stdio (`--mcp`) for external agents.
+- Built-in MCP server: on/off toggle in Settings serving loopback HTTP, plus `--mcp` over stdio for clients that launch the app.
+- Native Windows deadline notifications (app-branded toasts plus an in-app banner).
+- Optional per-profile passwords that gate profile deletion.
 - Seamless self-updater backed by GitHub Releases.
 
 User data lives in `%APPDATA%\TODO\data.json` and is preserved across updates.
@@ -28,11 +30,15 @@ The binary is written to `target\release\TODO.exe`.
 
 ## MCP server
 
+Turn it on in **Settings → MCP Server (Local)** and connect a client to the loopback URL it shows (`http://127.0.0.1:8765/mcp` by default) — no command line, and the toggle persists with the app.
+
+For clients that launch the executable themselves, the stdio fallback is unchanged:
+
 ```powershell
 .\target\release\TODO.exe --mcp
 ```
 
-The server speaks JSON-RPC 2.0 over stdio and supports `initialize`, `tools/list`, and `tools/call` for task listing, add/update/toggle/delete, and JSON export.
+Both transports speak JSON-RPC 2.0 and support `initialize`, `tools/list`, and `tools/call` for task listing, add/update/toggle/delete, and JSON export.
 
 ## Installer
 
@@ -52,7 +58,7 @@ cargo wix
 3. Runs `cargo test`.
 4. Builds the release binary.
 
-Pushing a `v*` tag additionally builds the MSI, writes `latest.json`, and publishes `TODO.exe`, `TODO.msi`, and `latest.json` to the GitHub Release. The app's default update endpoint points at:
+Pushing a `v*` tag additionally builds the MSI, writes `latest.json`, and publishes versioned `TODO-<version>.exe`, `TODO-<version>.msi`, and `latest.json` to the GitHub Release. The app's default update endpoint points at:
 
 ```
 https://api.github.com/repos/mibrahimzia/todo-desktop/releases/latest

@@ -1,6 +1,8 @@
 use crate::models::{CustomThemeColors, ThemeMode, ThemePreset};
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Rounding, Stroke};
 
+pub const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+
 pub struct Palette {
     pub bg: Color32,
     pub sidebar_bg: Color32,
@@ -27,9 +29,9 @@ impl Palette {
             match (preset, mode) {
                 (ThemePreset::ObsidianCharcoal, ThemeMode::Dark) => (
                     Color32::from_rgb(22, 23, 26),
-                    Color32::from_rgb(28, 30, 34),
-                    Color32::from_rgb(34, 36, 42),
-                    Color32::from_rgb(44, 47, 54),
+                    Color32::from_rgb(27, 29, 33),
+                    Color32::from_rgb(33, 35, 40),
+                    Color32::from_rgb(43, 46, 53),
                     Color32::from_rgb(56, 60, 69),
                     Color32::from_rgb(236, 238, 241),
                     Color32::from_rgb(146, 152, 163),
@@ -51,7 +53,7 @@ impl Palette {
                 ),
                 (ThemePreset::FluentSlate, ThemeMode::Dark) => (
                     Color32::from_rgb(25, 29, 36),
-                    Color32::from_rgb(32, 37, 46),
+                    Color32::from_rgb(31, 36, 45),
                     Color32::from_rgb(39, 45, 56),
                     Color32::from_rgb(49, 56, 69),
                     Color32::from_rgb(64, 73, 89),
@@ -122,12 +124,12 @@ impl Palette {
             };
 
         let surface = if has_bg {
-            Color32::from_rgba_unmultiplied(surf.r(), surf.g(), surf.b(), 224)
+            Color32::from_rgba_unmultiplied(surf.r(), surf.g(), surf.b(), 226)
         } else {
             surf
         };
         let sidebar_bg = if has_bg {
-            Color32::from_rgba_unmultiplied(sidebar.r(), sidebar.g(), sidebar.b(), 234)
+            Color32::from_rgba_unmultiplied(sidebar.r(), sidebar.g(), sidebar.b(), 238)
         } else {
             sidebar
         };
@@ -215,57 +217,14 @@ pub fn draw_brand_logo(painter: &Painter, rect: Rect, primary: Color32, accent: 
     ));
 }
 
-pub fn generate_window_icon() -> egui::IconData {
-    let sz = 32usize;
-    let mut rgba = vec![0u8; sz * sz * 4];
-    let set_px = |buf: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8| {
-        if x < sz && y < sz {
-            let i = (y * sz + x) * 4;
-            buf[i] = r;
-            buf[i + 1] = g;
-            buf[i + 2] = b;
-            buf[i + 3] = 255;
-        }
-    };
-
-    for y in 0..sz {
-        for x in 0..sz {
-            let nx = x as f32 / sz as f32;
-            let ny = y as f32 / sz as f32;
-            set_px(&mut rgba, x, y, 24, 26, 30);
-
-            let mx = (nx - 0.14) / 0.72;
-            let my = (ny - 0.14) / 0.72;
-            if (0.0..=1.0).contains(&mx) && (0.0..=1.0).contains(&my) {
-                let in_t_top = my < 0.14 && mx < 0.74;
-                let in_t_stem = (0.18..=0.31).contains(&mx) && my < 0.48;
-                let in_b_spine = (0.48..=0.61).contains(&mx) && my < 0.92;
-                let in_mid_bar = (0.44..=0.56).contains(&my) && (0.22..=0.78).contains(&mx);
-                let in_b_right_up = (0.76..=0.90).contains(&mx) && (0.08..=0.48).contains(&my);
-                let in_b_right_dn = (0.82..=0.96).contains(&mx) && (0.50..=0.92).contains(&my);
-                let in_c_left = (0.04..=0.18).contains(&mx) && (0.50..=0.92).contains(&my);
-                let in_bot = my > 0.86 && (0.14..=0.86).contains(&mx);
-
-                if in_c_left || (in_bot && mx < 0.66) {
-                    set_px(&mut rgba, x, y, 34, 211, 238);
-                } else if in_t_top
-                    || in_t_stem
-                    || in_b_spine
-                    || in_mid_bar
-                    || in_b_right_up
-                    || in_b_right_dn
-                    || in_bot
-                {
-                    set_px(&mut rgba, x, y, 238, 240, 244);
-                }
-            }
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: sz as u32,
-        height: sz as u32,
-    }
+pub fn load_window_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(EMBEDDED_LOGO_PNG).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }
 
 #[cfg(test)]

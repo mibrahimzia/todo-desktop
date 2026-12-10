@@ -1,8 +1,7 @@
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-// Enforced Character & Subtask Limits (UI + MCP)
 pub const MAX_TITLE_LEN: usize = 120;
 pub const MAX_DESC_LEN: usize = 1000;
 pub const MAX_SUBTASK_TITLE_LEN: usize = 100;
@@ -12,6 +11,9 @@ pub const MAX_URL_LEN: usize = 2048;
 
 pub const DEFAULT_UPDATE_ENDPOINT: &str =
     "https://api.github.com/repos/mibrahimzia/todo-desktop/releases/latest";
+
+/// Loopback port used when the in-app MCP server toggle is switched on.
+pub const DEFAULT_MCP_PORT: u16 = 8765;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayoutMode {
@@ -51,8 +53,8 @@ pub struct CustomThemeColors {
 impl Default for CustomThemeColors {
     fn default() -> Self {
         Self {
-            bg: [20, 22, 26],
-            surface: [32, 35, 41],
+            bg: [22, 23, 26],
+            surface: [33, 35, 40],
             accent: [0, 120, 212],
             highlight: [34, 211, 238],
             text: [236, 238, 241],
@@ -62,7 +64,7 @@ impl Default for CustomThemeColors {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DateFormatPreset {
-    DayMonYear, // Default: 09-Dec-2026
+    DayMonYear, // 09-Dec-2026
     YearMonDay, // 2026-12-09
     MonDayYear, // Dec-09-2026
     DayMonthYr, // 09/12/2026
@@ -98,7 +100,10 @@ impl DateFormatPreset {
 
     pub fn format_iso(self, iso: &str) -> String {
         if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
-            return dt.with_timezone(&Local).format(self.chrono_datetime_fmt()).to_string();
+            return dt
+                .with_timezone(&Local)
+                .format(self.chrono_datetime_fmt())
+                .to_string();
         }
         if let Ok(ndt) = NaiveDateTime::parse_from_str(iso, "%Y-%m-%d %H:%M") {
             return ndt.format(self.chrono_datetime_fmt()).to_string();
@@ -107,6 +112,50 @@ impl DateFormatPreset {
             return nd.format(self.chrono_date_fmt()).to_string();
         }
         iso.to_string()
+    }
+
+    pub fn split_iso_to_date_and_time(self, iso: &str) -> (String, u32, u32) {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
+            let local = dt.with_timezone(&Local);
+            return (
+                local.format(self.chrono_date_fmt()).to_string(),
+                local.hour(),
+                local.minute(),
+            );
+        }
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(iso, "%Y-%m-%d %H:%M") {
+            return (
+                ndt.format(self.chrono_date_fmt()).to_string(),
+                ndt.hour(),
+                ndt.minute(),
+            );
+        }
+        (self.format_iso(iso), 23, 59)
+    }
+
+    pub fn parse_date_and_time(self, date_input: &str, hour: u32, minute: u32) -> Option<String> {
+        let s = date_input.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let d_formats = [
+            self.chrono_date_fmt(),
+            "%d-%b-%Y",
+            "%Y-%m-%d",
+            "%b-%d-%Y",
+            "%d/%m/%Y",
+        ];
+        for fmt in d_formats {
+            if let Ok(nd) = NaiveDate::parse_from_str(s, fmt) {
+                let ndt = nd.and_hms_opt(hour.min(23), minute.min(59), 0)?;
+                if let Some(local_dt) = Local.from_local_datetime(&ndt).single() {
+                    return Some(local_dt.to_rfc3339());
+                }
+                return Some(ndt.format("%Y-%m-%d %H:%M").to_string());
+            }
+        }
+        // Fallback if user typed both date and time into the date box
+        self.parse_user_input(s)
     }
 
     pub fn parse_user_input(self, input: &str) -> Option<String> {
@@ -166,31 +215,31 @@ impl ColorBand {
             Self {
                 id: "todo".into(),
                 name: "TO BE DONE".into(),
-                rgb: [0, 120, 212], // Windows Blue
+                rgb: [0, 120, 212],
                 is_builtin: true,
             },
             Self {
                 id: "todo_deadline".into(),
                 name: "TO BE DONE (Deadline)".into(),
-                rgb: [34, 211, 238], // Cyan
+                rgb: [34, 211, 238],
                 is_builtin: true,
             },
             Self {
                 id: "done".into(),
                 name: "DONE".into(),
-                rgb: [52, 168, 83], // Muted Green
+                rgb: [52, 168, 83],
                 is_builtin: true,
             },
             Self {
                 id: "overdue".into(),
                 name: "NOT DONE - DEADLINE REACHED".into(),
-                rgb: [230, 126, 34], // Amber/Orange
+                rgb: [230, 126, 34],
                 is_builtin: true,
             },
             Self {
                 id: "urgent".into(),
                 name: "URGENT".into(),
-                rgb: [220, 53, 69], // Red
+                rgb: [220, 53, 69],
                 is_builtin: true,
             },
         ]
@@ -272,12 +321,12 @@ impl Task {
         } else {
             "todo"
         };
-        bands
-            .iter()
-            .find(|b| b.id == auto_id)
-            .unwrap_or(&bands[0])
+        bands.iter().find(|b| b.id == auto_id).unwrap_or(&bands[0])
     }
 
+    /// Strict two-way subtask sync:
+    /// - Completing the main task marks all subtasks complete.
+    /// - Unchecking the main task when all subtasks are complete automatically unchecks the last subtask.
     pub fn set_completed(&mut self, done: bool) {
         self.completed = done;
         if done {
@@ -289,6 +338,11 @@ impl Task {
             }
         } else {
             self.completed_at = None;
+            if !self.subtasks.is_empty() && self.subtasks.iter().all(|s| s.completed) {
+                if let Some(last) = self.subtasks.last_mut() {
+                    last.completed = false;
+                }
+            }
         }
     }
 
@@ -300,7 +354,6 @@ impl Task {
                 self.completed = true;
                 self.completed_at = Some(Local::now().to_rfc3339());
             } else if !all_done && self.completed {
-                // Reverts parent to TO BE DONE when any subtask is unchecked
                 self.completed = false;
                 self.completed_at = None;
             }
@@ -329,6 +382,8 @@ pub struct ExportTaskItem {
 pub struct ProfileData {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub password: Option<String>,
     pub tasks: Vec<Task>,
     pub tags: Vec<String>,
     pub next_id: u64,
@@ -340,10 +395,11 @@ pub struct ProfileData {
 }
 
 impl ProfileData {
-    pub fn new(id: String, name: String) -> Self {
+    pub fn new(id: String, name: String, password: Option<String>) -> Self {
         Self {
             id,
             name,
+            password: password.filter(|p| !p.trim().is_empty()),
             tasks: Vec::new(),
             tags: vec![
                 "Work".into(),
@@ -380,34 +436,20 @@ pub struct AppStore {
     pub notifications_enabled: bool,
     #[serde(default)]
     pub dev_update_override: Option<String>,
+    #[serde(default)]
+    pub mcp_server_enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub mcp_server_port: u16,
+}
+
+fn default_mcp_port() -> u16 {
+    DEFAULT_MCP_PORT
 }
 
 impl Default for AppStore {
     fn default() -> Self {
-        let mut default_profile = ProfileData::new("default".into(), "Personal Workspace".into());
-        default_profile.tasks.push(Task {
-            id: 1,
-            title: "Welcome to TODO".into(),
-            description: "Use the left sidebar for profiles, drag ::: handles to sort, and click + New for subtasks, deadlines, and attachments.".into(),
-            tag: "Personal".into(),
-            completed: false,
-            created_at: Local::now().to_rfc3339(),
-            deadline: None,
-            completed_at: None,
-            custom_band_id: None,
-            urls: vec!["https://github.com/mibrahimzia/todo-desktop".into()],
-            attachments: Vec::new(),
-            subtasks: vec![Subtask {
-                id: 1,
-                title: "Explore Settings & Themes".into(),
-                description: "Try the 3 built-in palettes or create custom color bands.".into(),
-                completed: false,
-            }],
-            notified_before: false,
-            notified_at: false,
-        });
-        default_profile.next_id = 2;
-
+        let default_profile =
+            ProfileData::new("default".into(), "Personal Workspace".into(), None);
         Self {
             profiles: vec![default_profile],
             active_profile_id: "default".into(),
@@ -425,6 +467,8 @@ impl Default for AppStore {
             notify_before_minutes: 15,
             notifications_enabled: true,
             dev_update_override: None,
+            mcp_server_enabled: false,
+            mcp_server_port: DEFAULT_MCP_PORT,
         }
     }
 }
@@ -455,20 +499,26 @@ impl AppStore {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Backward compatibility: v0.2.x stored a single `AppData` object (no profiles).
-// The migration below maps that legacy shape onto one `ProfileData` so user
-// tasks, tags, theme, background and update endpoint survive the upgrade.
-// ---------------------------------------------------------------------------
-
+// Legacy v0.2 migration structs so existing data.json files never lose tasks
 #[derive(Debug, Deserialize)]
 struct LegacyTask {
     id: u64,
     title: String,
+    #[serde(default)]
     description: String,
+    #[serde(default)]
     tag: String,
+    #[serde(default)]
     completed: bool,
 }
+
+// ---------------------------------------------------------------------------
+// Backward compatibility: v0.2.x stored a single flat `AppData` object (no
+// profiles). The migration below maps that legacy shape onto one `ProfileData`
+// so user tasks, tags, theme, background and update endpoint survive the
+// upgrade. `tasks`, `layout`, `density` and `theme` are required on purpose:
+// a corrupt v0.3 store must never be mistaken for legacy data and overwritten.
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct LegacyAppData {
@@ -504,18 +554,26 @@ fn migrate_legacy_store(content: &str) -> Option<AppStore> {
     let legacy: LegacyAppData = serde_json::from_str(content).ok()?;
     let now = Local::now().to_rfc3339();
 
+    let next_id = legacy
+        .next_id
+        .max(legacy.tasks.iter().map(|t| t.id).max().unwrap_or(0) + 1);
+
     let tasks: Vec<Task> = legacy
         .tasks
         .into_iter()
-        .map(|t| Task {
-            id: t.id,
-            title: t.title,
-            description: t.description,
-            tag: t.tag,
-            completed: t.completed,
+        .map(|lt| Task {
+            id: lt.id,
+            title: truncate_chars(&lt.title, MAX_TITLE_LEN),
+            description: truncate_chars(&lt.description, MAX_DESC_LEN),
+            tag: if lt.tag.is_empty() {
+                "Personal".into()
+            } else {
+                lt.tag
+            },
+            completed: lt.completed,
             created_at: now.clone(),
             deadline: None,
-            completed_at: if t.completed { Some(now.clone()) } else { None },
+            completed_at: if lt.completed { Some(now.clone()) } else { None },
             custom_band_id: None,
             urls: Vec::new(),
             attachments: Vec::new(),
@@ -539,9 +597,10 @@ fn migrate_legacy_store(content: &str) -> Option<AppStore> {
     let profile = ProfileData {
         id: "default".into(),
         name: "Personal Workspace".into(),
+        password: None,
         tasks,
         tags,
-        next_id: legacy.next_id.max(1),
+        next_id,
         bg_path: legacy.bg_path,
         bg_align_x: legacy.bg_align_x,
         bg_align_y: legacy.bg_align_y,
@@ -570,6 +629,8 @@ fn migrate_legacy_store(content: &str) -> Option<AppStore> {
         dev_update_override: legacy
             .update_manifest_url
             .filter(|s| !s.trim().is_empty()),
+        mcp_server_enabled: false,
+        mcp_server_port: DEFAULT_MCP_PORT,
     })
 }
 
@@ -660,15 +721,14 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_export_json_schema() {
-        let tasks = vec![Task {
+    fn sample_task() -> Task {
+        Task {
             id: 1,
             title: "Ship release".into(),
             description: "Build exe and msi".into(),
             tag: "Work".into(),
             completed: false,
-            created_at: Local::now().to_rfc3339(),
+            created_at: "2026-01-01T00:00:00+00:00".into(),
             deadline: None,
             completed_at: None,
             custom_band_id: None,
@@ -677,7 +737,12 @@ mod tests {
             subtasks: vec![],
             notified_before: false,
             notified_at: false,
-        }];
+        }
+    }
+
+    #[test]
+    fn test_export_json_schema() {
+        let tasks = vec![sample_task()];
         let json_str =
             build_export_json(&tasks, &ColorBand::default_bands(), DateFormatPreset::DayMonYear)
                 .unwrap();
@@ -713,6 +778,7 @@ mod tests {
         assert_eq!(store.profiles[0].tasks[0].title, "Old task");
         assert!(store.profiles[0].tasks[0].completed);
         assert_eq!(store.profiles[0].next_id, 2);
+        assert_eq!(store.profiles[0].tags, vec!["Work", "Home"]);
         assert_eq!(store.layout, LayoutMode::List);
         assert_eq!(store.density, DensityMode::Detailed);
         assert_eq!(store.theme_mode, ThemeMode::Dark);
@@ -723,6 +789,42 @@ mod tests {
             store.dev_update_override.as_deref(),
             Some("https://example.com/latest.json")
         );
+    }
+
+    #[test]
+    fn test_corrupt_store_is_not_mistaken_for_legacy() {
+        // A v0.3 store without the legacy `tasks`/`layout`/`density`/`theme` keys
+        // must not migrate into an empty legacy profile.
+        assert!(migrate_legacy_store(r#"{"profiles": [], "layout": "List"}"#).is_none());
+        assert!(migrate_legacy_store("not json").is_none());
+    }
+
+    #[test]
+    fn test_subtask_completion_sync_is_strict() {
+        let mut task = sample_task();
+        task.subtasks = vec![
+            Subtask {
+                id: 1,
+                title: "one".into(),
+                description: String::new(),
+                completed: false,
+            },
+            Subtask {
+                id: 2,
+                title: "two".into(),
+                description: String::new(),
+                completed: false,
+            },
+        ];
+
+        task.set_completed(true);
+        assert!(task.completed);
+        assert!(task.subtasks.iter().all(|s| s.completed));
+
+        task.set_completed(false);
+        assert!(!task.completed);
+        assert!(!task.subtasks[1].completed, "last subtask must uncheck");
+        assert!(task.subtasks[0].completed, "earlier subtasks stay checked");
     }
 }
 

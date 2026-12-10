@@ -114,16 +114,18 @@ jobs:
           $tag = $env:RELEASE_TAG
           $ver = $tag.TrimStart('v')
           $repo = "${{ github.repository }}"
+          $exeName = "TODO-$ver.exe"
+          $msiName = "TODO-$ver.msi"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target\release\TODO.exe" "dist\TODO.exe"
+          Copy-Item "target\release\TODO.exe" "dist\$exeName"
           $msi = Get-ChildItem "target\wix\*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $msi) { throw "No MSI produced by cargo wix" }
-          Copy-Item $msi.FullName "dist\TODO.msi"
+          Copy-Item $msi.FullName "dist\$msiName"
           $manifest = [ordered]@{
             version      = $ver
             tag          = $tag
-            download_url = "https://github.com/$repo/releases/download/$tag/TODO.exe"
-            msi_url      = "https://github.com/$repo/releases/download/$tag/TODO.msi"
+            download_url = "https://github.com/$repo/releases/download/$tag/$exeName"
+            msi_url      = "https://github.com/$repo/releases/download/$tag/$msiName"
           } | ConvertTo-Json
           [System.IO.File]::WriteAllText("dist\latest.json", $manifest, [System.Text.UTF8Encoding]::new($false))
 

@@ -7,6 +7,10 @@ use crate::updater::APP_VERSION;
 use chrono::Local;
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 pub fn run_mcp_server() {
     let stdin = std::io::stdin();
@@ -20,22 +24,27 @@ pub fn run_mcp_server() {
         let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let Some(req_id) = req.get("id").cloned() else {
+        let Some(response) = handle_rpc_request(&req) else {
             continue;
         };
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let result = handle_mcp_method(method, req.get("params").cloned().unwrap_or(json!({})));
-
-        let response = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": result
-        });
         if let Ok(out) = serde_json::to_string(&response) {
             let _ = writeln!(stdout, "{}", out);
             let _ = stdout.flush();
         }
     }
+}
+
+/// Shared JSON-RPC 2.0 dispatch for both transports. Returns `None` for
+/// notifications (no `id`), which must not receive a response.
+pub fn handle_rpc_request(req: &Value) -> Option<Value> {
+    let req_id = req.get("id").cloned()?;
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let result = handle_mcp_method(method, req.get("params").cloned().unwrap_or(json!({})));
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": result
+    }))
 }
 
 /// Chrome Native Messaging bridge (`TODO.exe --native-messaging`) for live Phase 2 extension sync
@@ -82,6 +91,243 @@ pub fn run_native_messaging_host() {
     }
 }
 
+const MAX_HTTP_HEAD: usize = 32 * 1024;
+const MAX_HTTP_BODY: usize = 4 * 1024 * 1024;
+
+/// In-process MCP server bound to loopback, owned by the Settings toggle.
+///
+/// Clients that cannot be told to launch `TODO.exe --mcp` (stdio) add the
+/// `http://127.0.0.1:<port>/mcp` URL instead. Loopback only and no CORS
+/// headers, so a page in the user's browser cannot read or mutate tasks.
+pub struct HttpMcpServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HttpMcpServer {
+    pub fn start(port: u16) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        let bound_port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = serve_http_connection(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            port: bound_port,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.port)
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for HttpMcpServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn serve_http_connection(mut stream: TcpStream) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    let head_end = loop {
+        if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > MAX_HTTP_HEAD {
+            return write_text(&mut stream, 431, "Request header too large.");
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+
+    let content_length = header("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_HTTP_BODY {
+        return write_text(&mut stream, 413, "Request body too large.");
+    }
+
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+
+    match method.as_str() {
+        "POST" => {
+            if path != "/mcp" && path != "/" {
+                return write_text(&mut stream, 404, "POST JSON-RPC to /mcp.");
+            }
+            // A browser page on another origin must not be able to drive the
+            // task list: require a loopback Origin (when one is sent) and a JSON
+            // content type, which a cross-site form/fetch cannot satisfy
+            // without a CORS preflight we never approve.
+            if let Some(origin) = header("origin") {
+                if !is_loopback_origin(origin) {
+                    return write_text(&mut stream, 403, "Cross-origin requests are not allowed.");
+                }
+            }
+            if let Some(content_type) = header("content-type") {
+                if !content_type
+                    .to_ascii_lowercase()
+                    .starts_with("application/json")
+                {
+                    return write_text(&mut stream, 415, "Content-Type must be application/json.");
+                }
+            }
+            let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": "Parse error" }
+                    }),
+                );
+            };
+            match handle_rpc_request(&request) {
+                Some(response) => write_json(&mut stream, 200, &response),
+                // Notifications carry no id and get an empty 202.
+                None => write_response(&mut stream, 202, "text/plain; charset=utf-8", b""),
+            }
+        }
+        "GET" | "HEAD" => write_text(
+            &mut stream,
+            405,
+            "This MCP endpoint accepts JSON-RPC 2.0 POSTs on /mcp.",
+        ),
+        // Some clients close a session with DELETE; treat it as a no-op.
+        "DELETE" => write_response(&mut stream, 202, "text/plain; charset=utf-8", b""),
+        _ => write_response(&mut stream, 405, "text/plain; charset=utf-8", b""),
+    }
+}
+
+/// True for origins that name this machine's loopback interface, e.g.
+/// `http://127.0.0.1:8765` or `http://localhost`. Anything else (including
+/// `null`) is a foreign page and must not reach the task store.
+fn is_loopback_origin(origin: &str) -> bool {
+    let rest = origin.trim().to_ascii_lowercase();
+    let rest = match rest.split_once("://") {
+        Some((scheme, rest)) if scheme == "http" || scheme == "https" => rest,
+        _ => return false,
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    // Strip the port, taking care of bracketed IPv6 authorities.
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host,
+        _ => authority,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn write_json(stream: &mut TcpStream, status: u16, value: &Value) -> std::io::Result<()> {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    write_response(stream, status, "application/json", &body)
+}
+
+fn write_text(stream: &mut TcpStream, status: u16, text: &str) -> std::io::Result<()> {
+    write_response(stream, status, "text/plain; charset=utf-8", text.as_bytes())
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        status_reason(status),
+        content_type,
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        _ => "OK",
+    }
+}
+
 pub fn handle_mcp_method(method: &str, params: Value) -> Value {
     match method {
         "initialize" => json!({
@@ -98,10 +344,13 @@ pub fn handle_mcp_method(method: &str, params: Value) -> Value {
                 },
                 {
                     "name": "create_profile",
-                    "description": "Create a new checklist profile for a clean canvas.",
+                    "description": "Create a new checklist profile for a clean canvas, optionally protected by a password.",
                     "inputSchema": {
                         "type": "object",
-                        "properties": { "name": { "type": "string" } },
+                        "properties": {
+                            "name": { "type": "string" },
+                            "password": { "type": "string", "description": "Optional password required to delete this profile." }
+                        },
                         "required": ["name"]
                     }
                 },
@@ -321,8 +570,14 @@ pub fn execute_tool(tool_name: &str, args: Value) -> String {
             if name.is_empty() {
                 return "Error: profile name cannot be empty".into();
             }
+            let password = args
+                .get("password")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let id = format!("profile_{}", Local::now().timestamp_millis());
-            store.profiles.push(ProfileData::new(id.clone(), name.clone()));
+            store
+                .profiles
+                .push(ProfileData::new(id.clone(), name.clone(), password));
             save_store(&store);
             json!({ "id": id, "name": name }).to_string()
         }
@@ -663,6 +918,91 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing tool: {}", expected);
         }
+    }
+
+    fn http_post_with(port: u16, headers: &[(&str, &str)], body: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+        let mut request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            request.push_str(&format!("{}: {}\r\n", name, value));
+        }
+        request.push_str("\r\n");
+        request.push_str(body);
+        stream.write_all(request.as_bytes()).expect("write request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read response");
+        response
+    }
+
+    fn http_post(port: u16, body: &str) -> String {
+        http_post_with(port, &[("Content-Type", "application/json")], body)
+    }
+
+    #[test]
+    fn test_http_transport_initialize_and_notification() {
+        // Port 0 asks the OS for a free loopback port.
+        let server = HttpMcpServer::start(0).expect("bind loopback");
+        let port = server.port();
+        assert!(port > 0);
+
+        let response = http_post(
+            port,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "got: {}", response);
+        let body = response
+            .split("\r\n\r\n")
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        let value: Value = serde_json::from_str(&body).expect("json-rpc body");
+        assert_eq!(value["id"], 1);
+        assert_eq!(value["result"]["serverInfo"]["name"], "todo-mcp");
+
+        // A notification (no id) must be acknowledged without a body.
+        let ack = http_post(port, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        assert!(ack.starts_with("HTTP/1.1 202 Accepted"), "got: {}", ack);
+    }
+
+    #[test]
+    fn test_http_transport_rejects_foreign_origin_and_form_posts() {
+        let server = HttpMcpServer::start(0).expect("bind loopback");
+        let port = server.port();
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}"#;
+
+        // A page on any other origin must not drive the task store.
+        let cross_site = http_post_with(
+            port,
+            &[("Content-Type", "application/json"), ("Origin", "https://evil.example")],
+            body,
+        );
+        assert!(
+            cross_site.starts_with("HTTP/1.1 403 Forbidden"),
+            "got: {}",
+            cross_site
+        );
+
+        // Plain form content types bypass preflight, so they are refused.
+        let form = http_post_with(port, &[("Content-Type", "text/plain")], body);
+        assert!(
+            form.starts_with("HTTP/1.1 415 Unsupported Media Type"),
+            "got: {}",
+            form
+        );
+
+        // Loopback origins and header-less local clients still work.
+        let local = http_post_with(
+            port,
+            &[
+                ("Content-Type", "application/json"),
+                ("Origin", "http://localhost:3000"),
+            ],
+            body,
+        );
+        assert!(local.starts_with("HTTP/1.1 200 OK"), "got: {}", local);
     }
 }
 
